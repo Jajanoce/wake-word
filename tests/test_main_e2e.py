@@ -1,0 +1,180 @@
+"""End-to-end test of `python -m wake_worker` over real pipes (S6/S7/S8).
+
+The child is a separate process speaking the seam on stdout; the WAV file is the
+developer-only audio setting. The test drives it with the real frame codec and
+checks that stdout carried protocol frames only, that stderr carried the logs,
+and that the configured phrase reached the worker.
+"""
+
+from __future__ import annotations
+
+import os
+import select
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Final
+
+import numpy as np
+import pytest
+
+import synth
+import wake_worker
+from wake_worker import protocol as p
+from wake_worker.sources import SourceError
+
+SRC_DIR: Final = Path(wake_worker.__file__).resolve().parents[1]
+TIMEOUT: Final = 15.0
+
+
+class ChildHost:
+    """A minimal host on the child's real stdout/stdin pipes."""
+
+    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+        self._process = process
+        self._decoder = p.FrameDecoder()
+        self._pending: list[dict[str, Any]] = []
+        self._out = process.stdout.fileno() if process.stdout is not None else -1
+        self.raw = bytearray()
+
+    def send(self, message: dict[str, Any]) -> None:
+        assert self._process.stdin is not None
+        self._process.stdin.write(p.encode_frame(message))
+        self._process.stdin.flush()
+
+    def _fill(self, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        while not self._pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(
+                    f"no frame within {timeout}s; raw stdout so far: {bytes(self.raw)!r}"
+                )
+            if not select.select([self._out], [], [], remaining)[0]:
+                continue
+            chunk = os.read(self._out, 65536)
+            if not chunk:
+                raise AssertionError(f"the child closed stdout; raw: {bytes(self.raw)!r}")
+            self.raw += chunk
+            self._pending.extend(self._decoder.feed(chunk))
+
+    def read(self, timeout: float = TIMEOUT) -> dict[str, Any]:
+        self._fill(timeout)
+        return self._pending.pop(0)
+
+    def read_until_eof(self, timeout: float = TIMEOUT) -> list[dict[str, Any]]:
+        """Drain stdout to end of file and return any frames decoded on the way."""
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError("the child kept stdout open")
+            if not select.select([self._out], [], [], remaining)[0]:
+                continue
+            chunk = os.read(self._out, 65536)
+            if not chunk:
+                return list(self._pending)
+            self.raw += chunk
+            self._pending.extend(self._decoder.feed(chunk))
+
+
+def test_the_environment_sets_the_phrase_and_the_audio_setting():
+    from wake_worker.__main__ import config_from_environment, make_source_factory
+
+    assert config_from_environment({}).phrase == "Makise"
+    assert config_from_environment({"WAKE_PHRASE": "despierta"}).phrase == "despierta"
+    assert config_from_environment({"WAKE_PHRASE": ""}).phrase == "Makise"
+
+    with pytest.raises(SourceError, match="no microphone backend yet"):
+        make_source_factory(None)("default")
+
+
+def test_python_m_wake_worker_speaks_the_seam_over_real_pipes(tmp_path):
+    wav = synth.write_wav(
+        tmp_path / "utterance.wav",
+        np.concatenate(
+            [synth.silence(0.3), synth.speech_like(0.6), synth.silence(1.0)]
+        ),
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(SRC_DIR),
+        "WAKE_DEV_WAV": str(wav),
+        "WAKE_PHRASE": "despierta",
+    }
+    process = subprocess.Popen(
+        [sys.executable, "-m", "wake_worker"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        cwd=str(SRC_DIR.parent),
+    )
+    stderr = b""
+    try:
+        host = ChildHost(process)
+        host.send(p.make_hello(session_token="e2e-token", generation=11))
+        assert host.read() == {
+            "type": "ready",
+            "protocol": p.PROTOCOL_VERSION,
+            "mod_id": "utsuwa-mod-wake",
+            "generation": 11,
+            "session_token": "e2e-token",
+            "capabilities": ["audio.frames", "conversation.intent", "status.publish"],
+        }
+        assert host.read() == p.make_status(state="paused")
+
+        host.send(p.make_lease_granted(lease=1, device="default"))
+        assert host.read() == p.make_status(state="listening")
+
+        wake = host.read()
+        assert wake["type"] == "wake_detected"
+        assert wake["lease"] == 1
+        assert wake["engine"] == "energy"
+        assert 0.0 <= wake["score"] <= 1.0
+        assert isinstance(wake["ts_ms"], int) and not isinstance(wake["ts_ms"], bool)
+        assert wake["ts_ms"] >= 0
+
+        host.send(p.make_ping(nonce="e2e"))
+        assert host.read() == p.make_pong(nonce="e2e")
+
+        host.send(p.make_lease_revoked(lease=1, reason="user"))
+        assert host.read() == p.make_lease_released(lease=1)
+        assert host.read() == p.make_status(state="paused")
+
+        host.send(p.make_quit())
+        assert host.read() == p.make_status(state="stopped")
+
+        assert host.read_until_eof() == [], "the child sent frames after `stopped`"
+        assert process.wait(timeout=TIMEOUT) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=TIMEOUT)
+
+    assert process.stderr is not None
+    stderr = process.stderr.read()
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is not None:
+            stream.close()
+
+    # Every byte the child wrote to stdout decoded as a valid frame, in order.
+    decoded = p.FrameDecoder().feed(bytes(host.raw))
+    assert [message["type"] for message in decoded] == [
+        "ready",
+        "status",
+        "status",
+        "wake_detected",
+        "pong",
+        "lease_released",
+        "status",
+        "status",
+    ]
+    for message in decoded:
+        assert not isinstance(p.parse_mod_message(message), p.UnknownMessage)
+
+    # stderr carried the logs, including the configured phrase (S6).
+    assert b"despierta" in stderr
+    assert b"wake_worker" in stderr
+    assert b'"type"' not in stderr
