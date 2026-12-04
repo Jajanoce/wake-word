@@ -80,9 +80,39 @@ def test_hourly_rate_and_the_zero_event_upper_bound():
     assert metrics.per_hour(3, 600.0) == pytest.approx(18.0)
     # Ten minutes of evidence with zero events does not prove a zero rate: the
     # one-sided 95% Poisson bound is -ln(0.05) / hours.
-    assert metrics.upper_95_per_hour(600.0) == pytest.approx(17.98, abs=0.01)
-    assert metrics.upper_95_per_hour(3600.0) == pytest.approx(2.996, abs=0.001)
-    assert metrics.upper_95_per_hour(0.0) is None
+    assert metrics.upper_95_per_hour(0, 600.0) == pytest.approx(17.98, abs=0.01)
+    assert metrics.upper_95_per_hour(0, 3600.0) == pytest.approx(2.996, abs=0.001)
+    assert metrics.upper_95_per_hour(0, 0.0) is None
+
+
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [
+        pytest.param(0, 2.9957, id="zero"),
+        pytest.param(1, 4.7439, id="one"),
+        pytest.param(3, 7.7537, id="three"),
+        # The 0/1/3 values above are the textbook ones. For k=10 the exact 95%
+        # point is 16.9622, not the 15.7052 quoted in the review advisory: at
+        # lambda=15.7052, P(X<=10) = 0.088, so that is a ~91% point. The assertion
+        # below re-derives the definition instead of trusting any table.
+        pytest.param(10, 16.9622, id="ten"),
+    ],
+)
+def test_the_exact_poisson_upper_bound_for_k_events(count, expected):
+    bound = metrics.poisson_upper_95(count)
+
+    assert bound == pytest.approx(expected, abs=1e-3)
+    assert metrics.poisson_cdf(count, bound) == pytest.approx(0.05, abs=1e-6)
+    assert bound > count, "the bound must exceed the count"
+    assert metrics.poisson_cdf(count, bound - 0.05) > 0.05, "the bound must be tight"
+
+
+def test_the_hourly_bound_accounts_for_the_observed_events():
+    # Three false wakes in 602.9 s: 17.9/h observed, and the 95% bound is 46.3/h,
+    # not the zero-event 17.9/h the naive bound printed.
+    assert metrics.upper_95_per_hour(3, 602.9) == pytest.approx(46.3, abs=0.1)
+    assert metrics.upper_95_per_hour(1, 602.9) == pytest.approx(28.3, abs=0.1)
+    assert metrics.upper_95_per_hour(0, 602.9) == pytest.approx(17.9, abs=0.1)
 
 
 # --- pipeline delay -------------------------------------------------------
@@ -107,6 +137,18 @@ class ScriptedListener:
         self.calls = 0
 
 
+def clock_from(step: float = 0.005):
+    """A scripted clock: every read advances by `step` seconds."""
+    reads = {"n": 0}
+
+    def clock() -> float:
+        value = reads["n"] * step
+        reads["n"] += 1
+        return value
+
+    return clock
+
+
 def clip(speech_s: float = 0.6, lead_s: float = 0.4, index: int = 0) -> corpus.Clip:
     return corpus.Clip(
         id=f"clip-{index}",
@@ -126,7 +168,7 @@ def test_pipeline_delay_runs_from_the_end_of_the_phrase_to_the_end_of_the_block(
     item = clip(speech_s=0.6, lead_s=0.4)
     audio = np.zeros(int(2.0 * corpus.SAMPLE_RATE), dtype=np.float32)
 
-    found = run.pipeline_pass(ScriptedListener(at=40), [(item, audio)])
+    found = run.pipeline_pass(ScriptedListener(at=40), [(item, audio)], clock=clock_from())
 
     assert len(found) == 1
     row = found[0]
@@ -135,6 +177,10 @@ def test_pipeline_delay_runs_from_the_end_of_the_phrase_to_the_end_of_the_block(
     # 40 blocks x 32 ms = 1.28 s of audio time; the phrase ends at 1.0 s.
     assert row["delay_s"] == pytest.approx(0.28)
     assert row["audio_s"] == pytest.approx(2.0)
+    # The feed call that returned the detection took 5 ms of wall time, so the
+    # end-to-end latency of this hit is the audio-time delay plus that call.
+    assert row["feed_s"] == pytest.approx(0.005)
+    assert row["latency_s"] == pytest.approx(0.285)
 
 
 def test_pipeline_reports_a_miss_and_resets_between_clips():
@@ -145,6 +191,8 @@ def test_pipeline_reports_a_miss_and_resets_between_clips():
 
     assert found[0]["hit"] is False
     assert found[0]["delay_s"] is None
+    assert found[0]["feed_s"] is None
+    assert found[0]["latency_s"] is None
     assert listener.calls > 0
 
 
@@ -160,6 +208,21 @@ def test_pipeline_rows_expose_seconds_and_the_summary_milliseconds():
     assert summary["median_ms"] == pytest.approx(rows[0]["delay_s"] * 1000.0)
 
 
+def test_the_end_to_end_latency_is_per_hit_not_a_sum_of_percentiles():
+    items = [
+        (clip(speech_s=0.6, lead_s=0.4, index=0), np.zeros(32000, np.float32)),
+        (clip(speech_s=0.6, lead_s=0.4, index=1), np.zeros(32000, np.float32)),
+    ]
+    rows = run.pipeline_pass(
+        ScriptedListener(at=40), items, clock=clock_from(step=0.01)
+    )
+
+    latencies = [row["latency_s"] for row in rows]
+    assert latencies == pytest.approx([0.28 + 0.01, 0.28 + 0.01])
+    boundary = metrics.delay_summary(latencies)
+    assert boundary["median_ms"] == pytest.approx(290.0)
+
+
 # --- CLI and paths --------------------------------------------------------
 
 
@@ -170,6 +233,11 @@ def test_parse_args_names_the_five_engine_configs():
     assert run.CONFIGS["whisper-small-cuda"].device == "cuda"
     assert run.CONFIGS["whisper-base-cpu"].compute_type == "int8"
     assert run.CONFIGS["kws"].kind == "kws"
+    assert run.parse_args(["run", "--engine", "kws", "--out", "/x"]).only == "all"
+    assert (
+        run.parse_args(["run", "--engine", "kws", "--out", "/x", "--only", "pipeline"]).only
+        == "pipeline"
+    )
     with pytest.raises(SystemExit):
         run.parse_args(["run", "--engine", "gpt", "--out", "/x"])
     with pytest.raises(SystemExit):
@@ -216,7 +284,8 @@ def fake_result(name: str = "kws", device: str = "cpu", tpr: float = 0.9) -> dic
             "summary": {"positive": {"n": 10, "hits": int(10 * tpr), "rate": tpr}},
         },
         "pipeline": {
-            "delay_ms": {"median": 800.0, "p95": 1200.0},
+            "delay_ms": {"median": 300.0, "p95": 330.0},
+            "latency_ms": {"median_ms": 800.0, "p95_ms": 1200.0},
             "cpu_s_per_audio_s": 0.02,
             "peak_rss_mb": 220.0,
             "summary": {
@@ -227,10 +296,11 @@ def fake_result(name: str = "kws", device: str = "cpu", tpr: float = 0.9) -> dic
         },
         "streams": {
             "negative-speech": {
-                "audio_s": 600.0,
+                # The real negative stream: 602.9 s, so the zero-event bound is 17.9/h.
+                "audio_s": 602.9,
                 "detections": 0,
                 "per_hour": 0.0,
-                "upper_95_per_hour": 17.98,
+                "upper_95_per_hour": 17.9,
             },
             "noise-mix": {
                 "audio_s": 600.0,
@@ -249,7 +319,21 @@ def test_the_report_has_one_row_per_run_and_an_honest_upper_bound():
     assert len(lines) == 2 + 2  # header + separator + two runs
     assert "kws" in lines[2]
     assert "whisper-base-cpu" in lines[3]
-    assert "≤" in lines[2] or "17.98" in lines[2]
+    # One row shows the end-to-end per-hit latency, not the audio-time delay.
+    assert "800.0/1200.0" in lines[2]
+
+
+def test_the_report_recomputes_the_bound_from_the_observed_events():
+    result = fake_result()
+    result["streams"]["negative-speech"].update(
+        {"detections": 3, "per_hour": 17.9, "upper_95_per_hour": 17.9}
+    )
+
+    row = [line for line in run.report_markdown([result]).splitlines() if line.startswith("|")][2]
+
+    # The stored stale value is ignored: three events bound the rate at 46.3/h.
+    assert "46.3" in row
+    assert "17.9 (≤46.3)" in row
 
 
 def test_the_report_renders_a_failed_config_instead_of_dropping_it():
@@ -264,6 +348,27 @@ def test_the_report_renders_a_failed_config_instead_of_dropping_it():
 
     assert "whisper-small-cuda" in text
     assert "libcublas" in text
+
+
+def test_report_refuses_a_missing_or_empty_results_directory(tmp_path, capsys):
+    assert run.main(["report", "--runs", str(tmp_path / "absent")]) == 2
+    assert "no result" in capsys.readouterr().err
+
+    (tmp_path / "empty").mkdir()
+    assert run.main(["report", "--runs", str(tmp_path / "empty")]) == 2
+    assert "no result" in capsys.readouterr().err
+
+
+def test_a_result_path_that_is_a_symlink_is_refused(tmp_path):
+    target = tmp_path / "elsewhere.json"
+    target.write_text("keep", encoding="utf-8")
+    link = tmp_path / "kws.json"
+    link.symlink_to(target)
+
+    with pytest.raises(corpus.BenchPathError):
+        run.write_result(link, fake_result())
+
+    assert target.read_text(encoding="utf-8") == "keep"
 
 
 def test_results_round_trip_through_json(tmp_path):

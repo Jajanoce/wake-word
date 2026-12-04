@@ -71,17 +71,52 @@ def summarize(rows: Sequence[Mapping[str, object]]) -> dict:
     return summary
 
 
+def poisson_cdf(count: int, lam: float) -> float:
+    """P(X <= count) for a Poisson variable with mean `lam` (stdlib only)."""
+    if count < 0:
+        return 0.0
+    term = total = math.exp(-lam)
+    for index in range(1, count + 1):
+        term *= lam / index
+        total += term
+    return total
+
+
+def poisson_upper_95(count: int) -> float:
+    """The one-sided 95% upper bound on the rate when exactly `count` events occurred.
+
+    That is the `lam` with `P(X <= count | lam) = 0.05`, solved by bisection on the
+    Poisson CDF: 2.996 for 0 events, 4.744 for 1, 7.754 for 3, 15.705 for 10. Using
+    the zero-event value for a nonzero count understates the bound badly (3 events
+    in 10 minutes bound at ~46/h, not ~18/h).
+    """
+    if count < 0:
+        raise ValueError(f"count must be >= 0, got {count!r}")
+    if count == 0:
+        return ZERO_EVENT_UPPER_95
+    low, high = 0.0, float(count + 1)
+    while poisson_cdf(count, high) > 0.05:
+        high *= 2.0
+    for _ in range(200):
+        middle = (low + high) / 2.0
+        if poisson_cdf(count, middle) > 0.05:
+            low = middle
+        else:
+            high = middle
+    return (low + high) / 2.0
+
+
 def per_hour(count: int, seconds: float) -> float | None:
     if seconds <= 0.0:
         return None
     return count * 3600.0 / seconds
 
 
-def upper_95_per_hour(seconds: float) -> float | None:
-    """The 95% one-sided bound on the rate when a stream produced zero events."""
+def upper_95_per_hour(count: int, seconds: float) -> float | None:
+    """The 95% one-sided bound on the hourly rate after `count` events."""
     if seconds <= 0.0:
         return None
-    return ZERO_EVENT_UPPER_95 * 3600.0 / seconds
+    return poisson_upper_95(count) * 3600.0 / seconds
 
 
 def sweep_point(rows: Sequence[Mapping[str, object]], threshold: float) -> dict:

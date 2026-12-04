@@ -8,6 +8,7 @@ real synthesis. Every path used here lives under the project cache.
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -151,6 +152,74 @@ def test_an_existing_cache_is_reused_without_new_synthesis(tmp_path):
 
     assert calls == []
     assert first == second
+
+
+def test_a_corrupted_array_is_rejected_with_a_diagnostic(tmp_path):
+    manifest = corpus.build(tmp_path, synthesize=fake_sine, stream_seconds=5.0)
+    entry = manifest["clips"][0]
+    path = tmp_path / entry["path"]
+    # Same sample count, different audio: only the sha256 can catch it.
+    np.save(path, np.load(path, allow_pickle=False) + np.float32(0.25))
+
+    with pytest.raises(corpus.CorpusIntegrityError) as raised:
+        corpus.load(tmp_path)
+
+    assert entry["path"] in str(raised.value)
+    assert "bench corpus" in str(raised.value)
+
+
+def test_a_manifest_without_its_arrays_is_rejected(tmp_path):
+    corpus.build(tmp_path / "full", synthesize=fake_sine, stream_seconds=5.0)
+    stale = tmp_path / "stale"
+    stale.mkdir()
+    shutil.copy(tmp_path / "full" / "manifest.json", stale / "manifest.json")
+
+    with pytest.raises(corpus.CorpusIntegrityError) as raised:
+        corpus.load(stale)
+
+    assert "regenerate" in str(raised.value)
+
+
+def test_a_directory_without_a_manifest_is_rejected(tmp_path):
+    (tmp_path / "empty").mkdir()
+
+    with pytest.raises(corpus.CorpusIntegrityError) as raised:
+        corpus.load(tmp_path / "empty")
+
+    assert "manifest" in str(raised.value)
+
+
+def test_a_failed_build_publishes_no_manifest(tmp_path):
+    calls: list[str] = []
+
+    def failing(text: str, length_scale: float) -> np.ndarray:
+        calls.append(text)
+        if len(calls) > 3:
+            raise RuntimeError("piper died")
+        return fake_sine(text, length_scale)
+
+    with pytest.raises(RuntimeError):
+        corpus.build(tmp_path, synthesize=failing, stream_seconds=5.0)
+
+    assert not (tmp_path / "manifest.json").exists()
+
+
+def test_the_manifest_is_never_written_through_a_symlink(tmp_path):
+    target = tmp_path / "elsewhere.txt"
+    target.write_text("keep", encoding="utf-8")
+    (tmp_path / "manifest.json").symlink_to(target)
+
+    with pytest.raises(corpus.BenchPathError):
+        corpus.build(tmp_path, synthesize=fake_sine, stream_seconds=5.0)
+
+    assert target.read_text(encoding="utf-8") == "keep"
+
+
+def test_the_build_leaves_no_temporary_manifest_behind(tmp_path):
+    manifest = corpus.build(tmp_path, synthesize=fake_sine, stream_seconds=5.0)
+
+    assert json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8")) == manifest
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_the_arrays_on_disk_match_the_manifest_hashes(tmp_path):

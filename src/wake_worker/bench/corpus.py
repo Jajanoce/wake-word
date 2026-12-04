@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -135,6 +136,16 @@ allowed so a test can keep its scratch in the project's `TMPDIR`
 
 class BenchPathError(ValueError):
     """The bench would write outside the project cache."""
+
+
+class CorpusIntegrityError(RuntimeError):
+    """The cached corpus is missing, stale or corrupted: it cannot be measured."""
+
+
+def refuse_symlink(path: Path) -> None:
+    """Refuse to write through a destination symlink."""
+    if path.is_symlink():
+        raise BenchPathError(f"{path} is a symlink; refusing to write through it")
 
 
 @dataclass(frozen=True, slots=True)
@@ -500,6 +511,10 @@ def build(
 ) -> dict:
     """Generate (or reuse) the corpus and write its manifest; returns the manifest."""
     root = resolve_dir(directory)
+    manifest_path = root / "manifest.json"
+    # A stale or hostile symlink must never receive the manifest or an array.
+    refuse_symlink(manifest_path)
+    refuse_symlink(manifest_path.with_name(manifest_path.name + ".tmp"))
     for sub in ("speech", "clips", "streams"):
         (root / sub).mkdir(parents=True, exist_ok=True)
     synth: Synthesizer = piper_synthesis if synthesize is None else synthesize
@@ -576,9 +591,13 @@ def build(
         "clips": items,
         "streams": streams,
     }
-    (root / "manifest.json").write_text(
+    # The manifest is the commit point: write it last and atomically, so a run
+    # never sees a manifest that describes arrays it has not published yet.
+    temporary = manifest_path.with_name(manifest_path.name + ".tmp")
+    temporary.write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
     )
+    os.replace(temporary, manifest_path)
     return manifest
 
 
@@ -594,12 +613,45 @@ def _file_sha256(path: Path) -> str | None:
 
 
 CLIP_FIELDS: Final = tuple(field.name for field in fields(Clip))
+REGENERATE: Final = "regenerate the cache with `python -m wake_worker.bench corpus`"
+
+
+def verify(root: Path, manifest: dict) -> list[str]:
+    """Every cached array must match its manifest entry: sample count and sha256."""
+    problems: list[str] = []
+    for entry in (*manifest.get("clips", ()), *manifest.get("streams", ())):
+        label = str(entry.get("path", entry.get("id", "?")))
+        try:
+            samples = np.load(root / label, allow_pickle=False)
+        except (OSError, ValueError) as exc:
+            problems.append(f"{label}: {exc}")
+            continue
+        if samples.size != entry["samples"]:
+            problems.append(
+                f"{label}: {samples.size} samples, the manifest says {entry['samples']}"
+            )
+        elif sha256_of(samples) != entry["sha256"]:
+            problems.append(f"{label}: sha256 differs from the manifest")
+    return problems
 
 
 def load(directory: str | Path) -> tuple[list[Clip], list[Stream], dict]:
-    """Read the manifest back: the clips with their real speech length, and streams."""
+    """Read the manifest back, verifying every array before it is measured."""
     root = resolve_dir(directory)
-    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    manifest_path = root / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CorpusIntegrityError(
+            f"{manifest_path}: no usable manifest ({exc}); {REGENERATE}"
+        ) from exc
+    problems = verify(root, manifest)
+    if problems:
+        raise CorpusIntegrityError(
+            f"{len(problems)} cached array(s) do not match {manifest_path}: "
+            + "; ".join(problems[:3])
+            + f"; {REGENERATE}"
+        )
     clips = [
         Clip(**{name: item[name] for name in CLIP_FIELDS}) for item in manifest["clips"]
     ]

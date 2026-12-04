@@ -30,7 +30,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Final, Sequence
+from typing import Callable, Final, Sequence
 
 import numpy as np
 
@@ -215,7 +215,10 @@ def engine_pass(
 
 
 def pipeline_pass(
-    listener: Listener, items: Sequence[tuple[corpus.Clip, np.ndarray]]
+    listener: Listener,
+    items: Sequence[tuple[corpus.Clip, np.ndarray]],
+    *,
+    clock: Callable[[], float] = time.perf_counter,
 ) -> list[dict]:
     """Stream each clip in 32 ms blocks; delay is audio time, not wall time.
 
@@ -224,29 +227,37 @@ def pipeline_pass(
     `end_of_block - (lead silence + speech)`: the algorithmic cost of the VAD
     segmenter (silence confirmation plus post-roll) plus this engine's inference.
     Like `audio_s`, the row carries seconds; `metrics.delay_summary` renders ms.
+    `feed_s` is the wall time of the `feed` call that returned the detection, so
+    `latency_s` is that hit's end-to-end latency: audio-time delay plus the work
+    that block triggered. Percentiles over `latency_s` are therefore per hit and
+    are never a sum of two percentiles from different populations.
     """
     rows = []
     for clip, audio in items:
         listener.reset()
         detection = None
         fired_at = None
+        feed_s = None
         detections = 0
         for index in range(0, audio.size, BLOCK_SAMPLES):
             now = (index // BLOCK_SAMPLES + 1) * BLOCK_S
+            began = clock()
             found = listener.feed(_block(audio, index), now=now)
+            elapsed = clock() - began
             if found is not None:
                 detections += 1
                 if fired_at is None:
-                    detection, fired_at = found, now
+                    detection, fired_at, feed_s = found, now, elapsed
+        delay_s = None if fired_at is None else fired_at - clip.speech_end_s
         rows.append(
             {
                 "id": clip.id,
                 "label": clip.label,
                 "condition": clip.condition,
                 "hit": fired_at is not None,
-                "delay_s": (
-                    None if fired_at is None else fired_at - clip.speech_end_s
-                ),
+                "delay_s": delay_s,
+                "feed_s": feed_s,
+                "latency_s": None if delay_s is None else delay_s + feed_s,
                 "detections": detections,
                 "audio_s": audio.size / SAMPLE_RATE,
                 "confidence": detection.confidence if detection else None,
@@ -292,6 +303,43 @@ def kws_sweep(items: Sequence[tuple[corpus.Clip, np.ndarray]]) -> list[dict]:
     return rows
 
 
+def _pipeline_block(listener: Listener, items: Sequence[tuple[corpus.Clip, np.ndarray]]) -> dict:
+    """The pipeline phase: detections, audio-time delay and per-hit end-to-end latency."""
+    before = _snapshot()
+    rows = pipeline_pass(listener, items)
+    return {
+        **_phase(before, sum(row["audio_s"] for row in rows)),
+        "clips": len(rows),
+        "delay_ms": metrics.delay_summary(
+            row["delay_s"] for row in rows if row["delay_s"] is not None
+        ),
+        "latency_ms": metrics.delay_summary(
+            row["latency_s"] for row in rows if row["latency_s"] is not None
+        ),
+        "summary": metrics.summarize(rows),
+        "rows": rows,
+    }
+
+
+def _corpus_items(corpus_dir: Path) -> list[tuple[corpus.Clip, np.ndarray]]:
+    clips, _, _ = corpus.load(corpus_dir)
+    return [(clip, corpus.array(corpus_dir, f"clips/{clip.id}.npy")) for clip in clips]
+
+
+def measure_pipeline(
+    config: EngineConfig, corpus_dir: Path, previous: dict, *, pipeline_every: int = 2
+) -> dict:
+    """Re-measure only the pipeline phase, keeping the stored engine/stream/sweep data."""
+    items = _corpus_items(corpus_dir)
+    detector = build_detector(config)
+    listener = VadListener(VadSegmenter(SileroVad(), SegmenterConfig()), detector)
+    result = dict(previous)
+    result["pipeline"] = _pipeline_block(
+        listener, items[:: max(1, pipeline_every)]
+    )
+    return result
+
+
 # --- one configuration ----------------------------------------------------
 
 
@@ -308,9 +356,7 @@ def measure(
     clips, stream_defs, manifest = corpus.load(corpus_dir)
     if limit:
         clips = clips[:limit]
-    items = [
-        (clip, corpus.array(corpus_dir, f"clips/{clip.id}.npy")) for clip in clips
-    ]
+    items = [(clip, corpus.array(corpus_dir, f"clips/{clip.id}.npy")) for clip in clips]
     result = {
         "config": asdict(config),
         "corpus": {
@@ -353,18 +399,7 @@ def measure(
     }
 
     listener = VadListener(VadSegmenter(SileroVad(), SegmenterConfig()), detector)
-    piped = items[:: max(1, pipeline_every)]
-    before = _snapshot()
-    pipeline_rows = pipeline_pass(listener, piped)
-    result["pipeline"] = {
-        **_phase(before, sum(row["audio_s"] for row in pipeline_rows)),
-        "clips": len(pipeline_rows),
-        "delay_ms": metrics.delay_summary(
-            row["delay_s"] for row in pipeline_rows if row["delay_s"] is not None
-        ),
-        "summary": metrics.summarize(pipeline_rows),
-        "rows": pipeline_rows,
-    }
+    result["pipeline"] = _pipeline_block(listener, items[:: max(1, pipeline_every)])
 
     if streams:
         measured = {}
@@ -398,11 +433,19 @@ def measure(
 
 HEADER: Final = (
     "| engine | device | load ms | 1st call ms | median ms | p95 ms | RTF | "
-    "pipeline delay median/p95 ms | CPU s/s | RSS MB | GPU MB | TPR | FP neg | "
+    "wake latency median/p95 ms | CPU s/s | RSS MB | GPU MB | TPR | FP neg | "
     "FP noise | FP/h neg (95% ≤) | FP/h noise (95% ≤) |"
 )
 SEPARATOR: Final = "|" + "---|" * HEADER.count(" | ") + "---|"
 COLUMNS: Final = HEADER.count("|") - 1
+
+
+def _hourly_bound(stream: dict) -> float | None:
+    """The count-aware bound, recomputed from the events the stream actually saw."""
+    count = stream.get("detections")
+    if count is None:
+        return None
+    return metrics.upper_95_per_hour(int(count), float(stream.get("audio_s") or 0.0))
 
 
 def _fmt(value, digits: int = 1) -> str:
@@ -428,7 +471,7 @@ def report_markdown(results: Sequence[dict]) -> str:
         pipeline = result.get("pipeline", {})
         streams = result.get("streams", {})
         latency = engine.get("latency_ms", {})
-        delay = pipeline.get("delay_ms", {})
+        wake_latency = pipeline.get("latency_ms", {})
         engine_summary = engine.get("summary", {})
         pipeline_summary = pipeline.get("summary", {})
         negative = streams.get("negative-speech", {})
@@ -441,7 +484,7 @@ def report_markdown(results: Sequence[dict]) -> str:
             _fmt(latency.get("median"), 2),
             _fmt(latency.get("p95"), 2),
             _fmt(engine.get("rtf"), 4),
-            f"{_fmt(delay.get('median_ms'))}/{_fmt(delay.get('p95_ms'))}",
+            f"{_fmt(wake_latency.get('median_ms'))}/{_fmt(wake_latency.get('p95_ms'))}",
             _fmt(engine.get("cpu_s_per_audio_s"), 3),
             _fmt(engine.get("peak_rss_mb")),
             _fmt(engine.get("gpu_used_mb")),
@@ -451,14 +494,15 @@ def report_markdown(results: Sequence[dict]) -> str:
             f"{pipeline_summary.get('negative', {}).get('n', 0)}",
             f"{pipeline_summary.get('noise', {}).get('hits', 0)}/"
             f"{pipeline_summary.get('noise', {}).get('n', 0)}",
-            f"{_fmt(negative.get('per_hour'))} (≤{_fmt(negative.get('upper_95_per_hour'))})",
-            f"{_fmt(noise.get('per_hour'))} (≤{_fmt(noise.get('upper_95_per_hour'))})",
+            f"{_fmt(negative.get('per_hour'))} (≤{_fmt(_hourly_bound(negative))})",
+            f"{_fmt(noise.get('per_hour'))} (≤{_fmt(_hourly_bound(noise))})",
         ]
         lines.append("| " + " | ".join(str(cell) for cell in cells) + " |")
     return "\n".join(lines) + "\n"
 
 
 def write_result(path: Path, result: dict) -> Path:
+    corpus.refuse_symlink(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -493,6 +537,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     runner.add_argument("--limit", type=int, default=None)
     runner.add_argument("--no-streams", action="store_true")
     runner.add_argument("--no-sweep", action="store_true")
+    runner.add_argument(
+        "--only",
+        choices=("all", "pipeline"),
+        default="all",
+        help="re-measure only the pipeline phase of an existing result file",
+    )
 
     reporter = sub.add_parser("report", help="render the table for a results directory")
     reporter.add_argument("--runs", required=True)
@@ -514,6 +564,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 json.loads(path.read_text(encoding="utf-8"))
                 for path in sorted(Path(args.runs).glob("*.json"))
             ]
+            if not results:
+                print(
+                    f"error: no result JSON in {args.runs}; run "
+                    "`python -m wake_worker.bench run --engine <name> --out <dir>` first",
+                    file=sys.stderr,
+                )
+                return 2
             print(report_markdown(results), end="")
             return 0
 
@@ -528,6 +585,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"generating the corpus in {corpus_dir} ...", file=sys.stderr)
             corpus.build(corpus_dir)
         out.mkdir(parents=True, exist_ok=True)
+        if args.only == "pipeline":
+            path = out / f"{config.name}.json"
+            if not path.is_file():
+                print(
+                    f"error: {path} does not exist; --only pipeline updates a "
+                    "complete measurement instead of clobbering it",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                result = measure_pipeline(
+                    config,
+                    corpus_dir,
+                    json.loads(path.read_text(encoding="utf-8")),
+                    pipeline_every=args.pipeline_every,
+                )
+            except Exception as exc:  # noqa: BLE001 - keep the stored measurement
+                print(f"FAILED {config.name}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                return 1
+            write_result(out / f"{config.name}.json", result)
+            print(report_markdown([result]), end="")
+            return 0
         try:
             result = measure(
                 config,
@@ -548,6 +627,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         write_result(out / f"{config.name}.json", result)
         print(report_markdown([result]), end="")
         return 0
-    except corpus.BenchPathError as exc:
+    except (corpus.BenchPathError, corpus.CorpusIntegrityError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
