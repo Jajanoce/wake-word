@@ -35,7 +35,9 @@ LOG_FORMAT: Final = "wake_worker %(levelname)s %(name)s: %(message)s"
 def config_from_environment(environ: Mapping[str, str] | None = None) -> WorkerConfig:
     """Build the worker config from the environment; `WAKE_PHRASE` is S6's setting."""
     settings = EngineSettings.from_environment(environ)
-    return dataclasses.replace(WorkerConfig(), phrase=settings.phrase)
+    return dataclasses.replace(
+        WorkerConfig(), phrase=settings.phrase, handoff_enabled=settings.handoff
+    )
 
 
 def make_source_factory(dev_wav: str | None) -> Callable[[str], FrameSource]:
@@ -61,13 +63,16 @@ def main() -> int:
         log.error("engine configuration failed: %s", exc)
         transport.close()
         return EXIT_BAD_ENGINE_CONFIG
-    config = dataclasses.replace(WorkerConfig(), phrase=settings.phrase)
+    config = dataclasses.replace(
+        WorkerConfig(), phrase=settings.phrase, handoff_enabled=settings.handoff
+    )
     log.info(
-        "starting engine=%s models=%s phrase=%r dev_wav=%r",
+        "starting engine=%s models=%s phrase=%r dev_wav=%r handoff=%s",
         engine.name,
         ",".join(engine.models_used) or "none",
         config.phrase,
         settings.dev_wav,
+        "on" if config.handoff_enabled else "off",
     )
     worker = Worker(
         transport=transport,

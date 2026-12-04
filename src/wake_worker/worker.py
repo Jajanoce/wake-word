@@ -6,6 +6,13 @@ is open, so `ping` is answered in every state and a revoke is never stuck behind
 a block. Every timing decision uses the injected `clock`, which keeps tests
 deterministic.
 
+Capture has two paths. The default handoff reuses the VAD segment that produced
+the last `wake_detected` (the detector consumed the whole utterance, so an
+instruction spoken in the same breath is already there), strips the wake phrase
+and proposes the rest without recording new audio. When no fresh segment from the
+current lease exists, capture records as before (`WAKE_HANDOFF=off` disables the
+handoff).
+
 Seam rules this module owns (S7, PROCESS-MOD-SEAM-V0.md): `hello` is answered
 with `ready` + `status paused`, and `ready` is the first frame the worker ever
 sends (a rejected handshake writes nothing and exits 3); the audio stream is
@@ -21,6 +28,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -28,6 +36,7 @@ from typing import Any, Final, Protocol, runtime_checkable
 
 import numpy as np
 
+from .core.matcher import PhraseMatcher, normalize
 from .detectors.base import rms
 from .listener import Listener
 from .protocol import (
@@ -83,6 +92,9 @@ takes over capture endpointing. It is deliberately lower than a detector's speec
 threshold, so trailing quiet is trimmed without cutting the utterance.
 """
 
+_WORD: Final = re.compile(r"\w", re.UNICODE)
+"""One word character; the handoff needs at least two after the wake phrase."""
+
 
 @dataclass(frozen=True, slots=True)
 class WorkerConfig:
@@ -97,6 +109,10 @@ class WorkerConfig:
     capture_max_s: float = 8.0
     capture_tail_silence_s: float = 0.7
     rearm_cooldown_s: float = 3.0
+    handoff_enabled: bool = True
+    """Reuse the detected wake segment for capture (T7); `WAKE_HANDOFF=off`."""
+    handoff_max_age_s: float = 5.0
+    """How old the detected segment may be, on the injected clock, to be reused."""
 
 
 @runtime_checkable
@@ -138,6 +154,17 @@ class Worker:
         self._listener_factory = listener_factory
         self._transcriber = transcriber
         self._clock = clock
+        try:
+            self._matcher: PhraseMatcher | None = PhraseMatcher(config.phrase)
+        except ValueError as exc:
+            # The placeholder engine never validates the phrase; never turn that
+            # into a launch failure, just run without the handoff.
+            log.warning(
+                "the wake phrase %r cannot be matched (%s); the handoff is disabled",
+                config.phrase,
+                exc,
+            )
+            self._matcher = None
 
         self._state = "paused"  # paused | listening | capturing
         self._paused_by_host = False  # pause asked for and not yet resumed
@@ -153,6 +180,7 @@ class Worker:
         self._capture_speech = False
         self._capture_silence_blocks = 0
         self._wake_sent_at: float | None = None
+        self._pending_lease: int | None = None  # lease of the last wake_detected
         self._capture_max_blocks = _blocks_for(config.capture_max_s)
         self._capture_tail_blocks = _blocks_for(config.capture_tail_silence_s)
 
@@ -358,14 +386,84 @@ class Worker:
                 self._lease,
             )
             return
+        lease = self._lease
+        handoff = self._take_handoff(lease)
+        if handoff is not None:
+            # The detector consumed the whole utterance, so an instruction spoken
+            # in the same breath is already in this segment. Transcribe it now;
+            # the host sees the normal capturing sequence either way.
+            self._enter("capturing")
+            result = self._transcribe(handoff)
+            instruction = None if result is None else self._instruction(result[0])
+            if result is not None and instruction is not None:
+                self._send(
+                    make_propose_transcript(
+                        lease=lease, text=instruction, confidence=result[1]
+                    )
+                )
+                self._back_to_listening()
+                return
+            if result is None or not self._stream_active():
+                # The failure was already reported as E_MODEL; without a stream
+                # there is nothing left to record, so end the capture honestly.
+                self._back_to_listening()
+                return
+            # Only the wake phrase (or nothing usable): record the instruction.
+            self._start_capture()
+            return
         if not self._stream_active():
             # Recording nothing would leave the host waiting for a transcript.
             log.warning("discarding capture: the audio source is exhausted")
             return
+        self._start_capture()
+        self._enter("capturing")
+
+    def _start_capture(self) -> None:
         self._capture = []
         self._capture_speech = False
         self._capture_silence_blocks = 0
-        self._enter("capturing")
+
+    def _take_handoff(self, lease: int) -> np.ndarray | None:
+        """The wake segment capture may reuse, or None for the recording path.
+
+        The segment must come from the current lease and be fresh on the injected
+        clock. It is consumed only when it is actually handed over, so the same
+        detection can never feed two captures.
+        """
+        if not self._config.handoff_enabled or self._transcriber is None:
+            return None
+        last = self._wake_sent_at
+        if last is None or self._pending_lease != lease:
+            return None
+        age = self._clock() - last
+        if age < 0.0 or age > self._config.handoff_max_age_s:
+            return None
+        listener = self._listener
+        take = getattr(listener, "take_pending_segment", None)
+        if take is None:
+            return None
+        segment = take()
+        if segment is None or segment.size == 0:
+            return None
+        return np.asarray(segment, dtype=np.float32)
+
+    def _instruction(self, text: str) -> str | None:
+        """Everything after the wake phrase, or None when no instruction remains.
+
+        The remainder is the normalized text (lowercase, accents folded,
+        punctuation collapsed to spaces), because `PhraseMatcher` reports offsets
+        into that same normalized form.
+        """
+        if self._matcher is None:
+            return None
+        normalized = normalize(text)
+        match = self._matcher.match(normalized)
+        if match is None:
+            return None
+        rest = normalized[match.end :].strip()
+        if len(_WORD.findall(rest)) < 2:
+            return None
+        return rest
 
     # --- audio ------------------------------------------------------------
 
@@ -431,6 +529,7 @@ class Worker:
         if lease is None:
             return
         self._wake_sent_at = now
+        self._pending_lease = lease
         self._send(
             make_wake_detected(
                 lease=lease,
@@ -570,6 +669,7 @@ class Worker:
                 )
 
     def _reset_listener(self) -> None:
+        self._pending_lease = None
         if self._listener is None:
             return
         try:

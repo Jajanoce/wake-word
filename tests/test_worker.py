@@ -9,6 +9,7 @@ on real audio.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import struct
 import time
@@ -18,7 +19,7 @@ import pytest
 
 import synth
 from fake_host import JOIN_TIMEOUT, SESSION_TOKEN, FakeHost, SourceRig
-from wake_worker.detectors import EnergyDetector
+from wake_worker.detectors import Detection, EnergyDetector
 from wake_worker.listener import SimpleSegmentListener
 from wake_worker.sources import BLOCK_SAMPLES, SAMPLE_RATE, SourceError
 from wake_worker.worker import Worker, WorkerConfig
@@ -73,6 +74,56 @@ class BoomListener:
 
     def reset(self) -> None:
         self.reset_count += 1
+
+
+class ScriptedTranscriber:
+    """Returns one scripted text per call and records the audio it received."""
+
+    name = "scripted"
+
+    def __init__(self, *texts: str, confidence: float = 0.5) -> None:
+        self._texts = list(texts)
+        self.confidence = confidence
+        self.audio: list[np.ndarray] = []
+
+    def transcribe(self, audio: np.ndarray) -> tuple[str, float]:
+        self.audio.append(np.asarray(audio, dtype=np.float32))
+        return (self._texts.pop(0) if self._texts else "recorded"), self.confidence
+
+
+class PickupListener:
+    """Reports scripted detections and keeps a scripted wake segment for handoff."""
+
+    name = "pickup"
+
+    def __init__(
+        self,
+        segment: np.ndarray | None = None,
+        *,
+        detections: int = 1,
+        keep_on_reset: bool = False,
+    ) -> None:
+        self.segment = segment
+        self.pending = segment
+        self.remaining = detections
+        self.keep_on_reset = keep_on_reset
+        self.resets = 0
+
+    def feed(self, block: np.ndarray, *, now: float):
+        if self.remaining <= 0:
+            return None
+        self.remaining -= 1
+        self.pending = self.segment
+        return Detection(word="Makise", text="Makise", confidence=1.0, latency_ms=0.0)
+
+    def take_pending_segment(self) -> np.ndarray | None:
+        segment, self.pending = self.pending, None
+        return segment
+
+    def reset(self) -> None:
+        self.resets += 1
+        if not self.keep_on_reset:
+            self.pending = None
 
 
 def energy_listener() -> SimpleSegmentListener:
@@ -685,6 +736,233 @@ def test_the_end_of_the_stream_ends_a_running_capture(rig_factory):
     assert rig.host.expect("propose_transcript")["lease"] == 1
     assert rig.host.expect("status")["state"] == "listening"
     assert len(transcriber.audio) == 1
+
+
+# --- wake-utterance handoff ----------------------------------------------
+
+
+def wake_segment() -> np.ndarray:
+    return np.linspace(0.01, 0.2, 1600, dtype=np.float32)
+
+
+def test_capture_hands_off_the_wake_segment_and_proposes_the_instruction(rig_factory):
+    # T7: the detector consumed the whole wake utterance, so the instruction is
+    # already inside the segment. Capture must reuse it instead of recording the
+    # silence that follows, and it must not open a new recording.
+    segment = wake_segment()
+    transcriber = ScriptedTranscriber(" Makise, abre la ventana por favor.")
+    rig = rig_factory(
+        transcriber=transcriber,
+        listener_factory=lambda: PickupListener(segment),
+    )
+    rig.handshake()
+    rig.listen(1)
+    assert rig.host.expect("wake_detected")["lease"] == 1
+
+    rig.host.capture()
+    assert rig.host.expect("status")["state"] == "capturing"
+    transcript = rig.host.expect("propose_transcript")
+
+    assert transcript == {
+        "type": "propose_transcript",
+        "lease": 1,
+        "text": "abre la ventana por favor",
+        "confidence": 0.5,
+    }
+    assert rig.host.expect("status")["state"] == "listening"
+    assert len(transcriber.audio) == 1
+    assert np.array_equal(transcriber.audio[0], segment)
+    # ADR P-A6: one detection is at most one turn, and the mod never asks for
+    # the turn itself (the spec only defines `request_turn`, not a worker use).
+    assert "request_turn" not in [message.get("type") for message in rig.host.received]
+
+
+def test_a_wake_only_transcript_falls_back_to_recording(rig_factory):
+    segment = wake_segment()
+    transcriber = ScriptedTranscriber("Makise.", "abre la ventana por favor")
+    rig = rig_factory(
+        transcriber=transcriber,
+        listener_factory=lambda: PickupListener(segment),
+    )
+    rig.handshake()
+    rig.listen(1)
+    rig.host.expect("wake_detected")
+
+    rig.host.capture()
+    assert rig.host.expect("status")["state"] == "capturing"
+    rig.sources.last.feed_audio(synth.speech_like(0.5))
+
+    transcript = rig.host.expect("propose_transcript")
+    assert transcript["text"] == "abre la ventana por favor"
+    assert transcript["lease"] == 1
+    assert rig.host.expect("status")["state"] == "listening"
+    assert len(transcriber.audio) == 2
+
+
+def test_a_stale_wake_segment_falls_back_to_recording(rig_factory):
+    segment = wake_segment()
+    transcriber = ScriptedTranscriber("abre la ventana por favor")
+    rig = rig_factory(
+        transcriber=transcriber,
+        listener_factory=lambda: PickupListener(segment),
+    )
+    rig.handshake()
+    rig.listen(1)
+    rig.host.expect("wake_detected")
+
+    rig.clock.now += 10.0  # handoff_max_age_s is 5 s
+    rig.host.capture()
+    assert rig.host.expect("status")["state"] == "capturing"
+    rig.sources.last.feed_audio(synth.speech_like(0.5))
+
+    assert rig.host.expect("propose_transcript")["text"] == "abre la ventana por favor"
+    assert rig.host.expect("status")["state"] == "listening"
+    assert len(transcriber.audio) == 1  # the stale segment was never transcribed
+
+
+def test_a_wake_segment_from_a_previous_lease_is_not_reused(rig_factory):
+    # The listener here deliberately keeps its pending segment across `reset`,
+    # so the worker's own lease tag is what refuses the old audio.
+    segment = wake_segment()
+    transcriber = ScriptedTranscriber("abre la ventana por favor")
+    rig = rig_factory(
+        transcriber=transcriber,
+        listener_factory=lambda: PickupListener(segment, keep_on_reset=True),
+    )
+    rig.handshake()
+    rig.listen(1)
+    rig.host.expect("wake_detected")
+    rig.host.revoke(1)
+    rig.host.expect("lease_released")
+    rig.host.expect("status")
+    rig.host.grant(2)
+    assert rig.host.expect("status")["state"] == "listening"
+
+    rig.host.capture()
+    assert rig.host.expect("status")["state"] == "capturing"
+    rig.sources.last.feed_audio(synth.speech_like(0.5))
+
+    assert rig.host.expect("propose_transcript")["text"] == "abre la ventana por favor"
+    assert rig.host.expect("status")["state"] == "listening"
+    assert len(transcriber.audio) == 1
+
+
+def test_wake_handoff_off_records_the_capture(rig_factory):
+    config = dataclasses.replace(CAPTURE_CONFIG, handoff_enabled=False)
+    segment = wake_segment()
+    transcriber = ScriptedTranscriber("abre la ventana por favor")
+    rig = rig_factory(
+        config=config,
+        transcriber=transcriber,
+        listener_factory=lambda: PickupListener(segment),
+    )
+    rig.handshake()
+    rig.listen(1)
+    rig.host.expect("wake_detected")
+
+    rig.host.capture()
+    assert rig.host.expect("status")["state"] == "capturing"
+    rig.sources.last.feed_audio(synth.speech_like(0.5))
+
+    assert rig.host.expect("propose_transcript")["text"] == "abre la ventana por favor"
+    assert rig.host.expect("status")["state"] == "listening"
+    assert len(transcriber.audio) == 1
+
+
+def test_a_consumed_wake_segment_is_never_proposed_twice(rig_factory):
+    segment = wake_segment()
+    transcriber = ScriptedTranscriber(
+        "Makise, abre la ventana por favor", "pon música tranquila"
+    )
+    rig = rig_factory(
+        transcriber=transcriber,
+        listener_factory=lambda: PickupListener(segment),
+    )
+    rig.handshake()
+    rig.listen(1)
+    rig.host.expect("wake_detected")
+
+    rig.host.capture()
+    assert rig.host.expect("status")["state"] == "capturing"
+    assert rig.host.expect("propose_transcript")["text"] == "abre la ventana por favor"
+    assert rig.host.expect("status")["state"] == "listening"
+
+    rig.host.capture()
+    assert rig.host.expect("status")["state"] == "capturing"
+    rig.sources.last.feed_audio(synth.speech_like(0.5))
+
+    assert rig.host.expect("propose_transcript")["text"] == "pon música tranquila"
+    assert rig.host.expect("status")["state"] == "listening"
+    assert len(transcriber.audio) == 2
+
+
+# --- one detection, at most one turn (audit) ------------------------------
+
+
+def test_a_second_capture_while_capturing_is_discarded(rig_factory):
+    transcriber = FakeTranscriber()
+    rig = rig_factory(transcriber=transcriber)
+    rig.handshake()
+    rig.listen(1)
+
+    rig.host.capture()
+    assert rig.host.expect("status")["state"] == "capturing"
+    rig.host.capture()  # a host mistake, not a second turn
+    rig.host.expect_nothing(0.2)
+
+    rig.sources.last.feed_audio(synth.speech_like(0.5))
+    assert rig.host.expect("propose_transcript")["lease"] == 1
+    assert rig.host.expect("status")["state"] == "listening"
+    states = [m["state"] for m in rig.host.received if m.get("type") == "status"]
+    assert states.count("capturing") == 1
+    assert len(transcriber.audio) == 1
+
+
+def test_a_tts_revoke_discards_the_pending_wake_segment(rig_factory):
+    # Section 6: while a revoke is pending nothing audio-derived is accepted, and
+    # audio received before the revoke must never surface afterwards.
+    segment = wake_segment()
+    transcriber = ScriptedTranscriber("abre la ventana por favor")
+    rig = rig_factory(
+        transcriber=transcriber,
+        listener_factory=lambda: PickupListener(segment),
+    )
+    rig.handshake()
+    rig.listen(1)
+    rig.host.expect("wake_detected")
+
+    rig.host.revoke(1, reason="tts")
+    assert rig.host.expect("lease_released")["lease"] == 1
+    assert rig.host.expect("status")["state"] == "paused"
+    rig.host.expect_nothing(0.2)
+    assert transcriber.audio == []
+    assert "propose_transcript" not in [m.get("type") for m in rig.host.received]
+
+    rig.host.grant(2)
+    assert rig.host.expect("status")["state"] == "listening"
+    rig.host.capture()
+    assert rig.host.expect("status")["state"] == "capturing"
+    rig.sources.last.feed_audio(synth.speech_like(0.5))
+    assert rig.host.expect("propose_transcript")["lease"] == 2
+    assert len(transcriber.audio) == 1
+
+
+def test_the_worker_never_requests_a_turn(rig_factory):
+    # The spec defines `request_turn` but the D2 capture flow is
+    # wake_detected -> capture -> propose_transcript; the facade decides the turn.
+    transcriber = FakeTranscriber()
+    rig = rig_factory(transcriber=transcriber)
+    rig.handshake()
+    rig.listen(1)
+
+    rig.sources.last.feed_audio(synth.speech_like(0.4))
+    assert rig.host.expect("wake_detected")["lease"] == 1
+    rig.host.capture()
+    assert rig.host.expect("status")["state"] == "capturing"
+    rig.sources.last.feed_audio(synth.speech_like(0.4))
+    rig.host.expect("propose_transcript")
+
+    assert "request_turn" not in [m.get("type") for m in rig.host.received]
 
 
 # --- shutdown -------------------------------------------------------------

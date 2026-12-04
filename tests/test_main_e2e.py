@@ -103,6 +103,10 @@ def test_the_environment_sets_the_phrase_and_the_audio_setting():
     with pytest.raises(SourceError, match="no microphone backend yet"):
         make_source_factory(None)("default")
 
+    # T7: the handoff is on by default and the environment can turn it off.
+    assert config_from_environment({}).handoff_enabled is True
+    assert config_from_environment({"WAKE_HANDOFF": "off"}).handoff_enabled is False
+
 
 def test_python_m_wake_worker_speaks_the_seam_over_real_pipes(tmp_path):
     wav = synth.write_wav(
@@ -234,6 +238,15 @@ def test_a_bad_engine_setting_exits_4_before_any_protocol_byte(tmp_path):
     assert b"stub" in process.stderr
 
 
+def test_a_bad_handoff_setting_exits_4_before_any_protocol_byte(tmp_path):
+    process = run_launch_failure(tmp_path, WAKE_HANDOFF="maybe")
+
+    assert process.returncode == 4
+    assert process.stdout == b""
+    assert b"WAKE_HANDOFF" in process.stderr
+    assert b"maybe" in process.stderr
+
+
 # --- real wake plus Whisper capture ---------------------------------------
 
 KWS_PROBLEMS = models.verify(models.KWS)
@@ -265,6 +278,9 @@ def drive_wake_then_capture(
         **clean_environment(),
         "PYTHONPATH": str(SRC_DIR),
         "WAKE_DEV_WAV": str(wav),
+        # This flow exercises the recording path (a second utterance after the
+        # wake); the one-segment handoff has its own test below.
+        "WAKE_HANDOFF": "off",
         **settings,
     }
     process = subprocess.Popen(
@@ -323,6 +339,85 @@ def drive_wake_then_capture(
             stream.close()
 
     assert startup in stderr
+    assert b'"type"' not in stderr
+
+
+@pytest.mark.skipif(bool(SMALL_PROBLEMS), reason="; ".join(SMALL_PROBLEMS))
+@pytest.mark.skipif(SPEECH_REASON is not None, reason=SPEECH_REASON or "")
+def test_the_defaults_hand_off_a_one_segment_wake_and_instruction(tmp_path):
+    # One breath: the whole utterance is the VAD segment the detector judges, so
+    # the instruction is already in the audio and capture must reuse it instead
+    # of recording the silence that follows. No WAKE_* override: the documented
+    # defaults (whisper/small/auto, handoff on) are what run.
+    samples = np.concatenate(
+        [
+            synth.silence(0.4),
+            speech.utterance("Makise, abre la ventana por favor."),
+            synth.silence(2.0),
+        ]
+    )
+    wav = synth.write_wav(tmp_path / "one-breath.wav", samples)
+    env = {
+        **clean_environment(),
+        "PYTHONPATH": str(SRC_DIR),
+        "WAKE_DEV_WAV": str(wav),
+    }
+    process = subprocess.Popen(
+        [sys.executable, "-m", "wake_worker"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        cwd=str(SRC_DIR.parent),
+    )
+    try:
+        host = ChildHost(process)
+        host.send(p.make_hello(session_token=TOKEN, generation=5))
+        ready = host.read()
+        assert ready["type"] == "ready"
+        assert ready["mod_id"] == MOD_ID
+        assert host.read() == p.make_status(state="paused")
+
+        host.send(p.make_lease_granted(lease=1, device="default"))
+        assert host.read() == p.make_status(state="listening")
+
+        wake = host.read()
+        assert wake["type"] == "wake_detected"
+        assert wake["lease"] == 1
+
+        host.send(p.make_capture())
+        assert host.read() == p.make_status(state="capturing")
+        transcript = host.read()
+        assert transcript["type"] == "propose_transcript"
+        assert transcript["lease"] == 1
+        words = normalize(transcript["text"])
+        print(f"handoff transcript: {transcript['text']!r}")
+        assert "abre" in words, transcript
+        assert "ventana" in words, transcript
+        assert "makise" not in words, "the wake phrase must be stripped"
+        assert 0.0 <= transcript["confidence"] <= 1.0
+        assert host.read() == p.make_status(state="listening")
+
+        host.send(p.make_lease_revoked(lease=1, reason="user"))
+        assert host.read() == p.make_lease_released(lease=1)
+        assert host.read() == p.make_status(state="paused")
+
+        host.send(p.make_quit())
+        assert host.read() == p.make_status(state="stopped")
+        assert host.read_until_eof() == []
+        assert process.wait(timeout=TIMEOUT) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=TIMEOUT)
+
+    assert process.stderr is not None
+    stderr = process.stderr.read()
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is not None:
+            stream.close()
+
+    assert b"engine=whisper models=whisper-small" in stderr
     assert b'"type"' not in stderr
 
 

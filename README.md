@@ -64,12 +64,14 @@ environment only; argv is never read for behavior:
 | `WAKE_DEVICE` | `auto` (default), `cpu`, or `cuda`. `auto` tries CUDA and falls back to CPU `int8`; an explicit device never falls back. |
 | `WAKE_PHRASE` | S6 wake phrase; defaults to `Makise`. It reaches both real engines, and each derives its hint prompt from it (`Vocabulario: Makise.`). The energy placeholder ignores it. |
 | `WAKE_DEV_WAV` | Developer-only audio: a 16 kHz mono 16-bit WAV replayed block by block through `WavFileSource`. Unset means there is no microphone backend yet, so a `lease_granted` is answered with `error{E_AUDIO_DEVICE}`. |
+| `WAKE_HANDOFF` | `on` (default) or `off`: answer `capture` from the VAD segment that produced the wake (one-breath «Makise, abre la ventana») instead of recording a second utterance. See [Wake-utterance handoff](#wake-utterance-handoff-t7). |
 
 The defaults follow the D-W2 measurement in [RESULTS.md](RESULTS.md) §6: through
 the VAD pipeline whisper-small kept every wake and produced no false positive in
 that corpus, while KWS lost one utterance in three, so KWS is an explicit opt-in
 (`WAKE_ENGINE=kws`). Whisper gates on the phrase match alone, with no confidence
-threshold; KWS keeps its 0.25 spotter threshold.
+threshold; KWS keeps its 0.25 spotter threshold. The handoff is on by default;
+the listening engine is otherwise unchanged.
 
 Exit codes: `0` clean shutdown (`quit`, end of file, or the host closed the pipe),
 `2` a fatal frame after `ready`, `3` no valid `hello` before the worker was ready,
@@ -223,6 +225,39 @@ sherpa-onnx 2.0.1 returns only the matched keyword string, no probability, so
 `VadListener` that is the segment's oldest judged sample, so it includes the
 pre-roll and the whole segment.
 
+### Segment tail padding (T7)
+
+`VadListener(..., tail_pad_ms=400)` appends 400 ms of digital silence to the
+segment it hands the detector; the capture path never sees that pad.
+`sherpa-onnx` only emits a keyword when its streaming decode chunk completes, and
+a VAD segment can end only 0.22–0.32 s after the phrase (T6/L11), so the pad
+recovers most of the KWS positives the pipeline used to lose. `tail_pad_ms=0`
+restores the exact pre-T7 detector input. The reported `Detection.latency_ms`
+still starts at the segment's oldest judged sample and remains an upper bound;
+the pad is neither wall time nor captured audio.
+
+### Wake-utterance handoff (T7)
+
+The detector consumes the whole VAD segment, so «Makise, abre la ventana» in one
+breath is already inside the audio that produced `wake_detected`. With
+`WAKE_HANDOFF=on` (the default), `capture` reuses that segment when it belongs to
+the current lease and is fresh on the monotonic clock (default
+`WorkerConfig.handoff_max_age_s` = 5 s): the worker transcribes it, strips
+everything up to and including the configured phrase and its aliases with
+`core.matcher.PhraseMatcher`, and answers `propose_transcript` with the normalized
+remainder when at least two word characters remain. The host still sees `status
+capturing`, the proposal and `status listening`; no new audio is recorded and no
+audio leaves the worker.
+
+It otherwise falls back to recording: no fresh segment, a segment from an older
+lease, a transcript that contains only the wake phrase, or `WAKE_HANDOFF=off`.
+Pause, revoke and a new lease discard the remembered segment, and taking it
+consumes it, so one detection can never answer two captures. Trade-off: the
+instruction is transcribed from the same VAD segment, so a pause longer than the
+VAD minimum silence (320 ms) between the phrase and the instruction splits them
+and the normal recording path applies. The forwarded instruction is normalized
+(lowercase, accents folded, punctuation collapsed to spaces).
+
 ## Engine bench (D-W2, S5)
 
 `src/wake_worker/bench/` measures the engine choice with local synthetic audio. No
@@ -299,7 +334,10 @@ Importing it is light: `faster_whisper` and `onnxruntime` are imported only when
   The legacy `maquise` alias applies only when the phrase normalizes to the
   default `Makise`; a custom phrase gets only the aliases passed explicitly.
 - `VadListener` in `src/wake_worker/listener.py` — the `Listener` implementation
-  that feeds the segmenter and calls the detector once per finished segment.
+  that feeds the segmenter and calls the detector once per finished segment. It
+  pads the detector input with 400 ms of silence by default (`tail_pad_ms`) and
+  keeps the unpadded segment behind the last detection for `take_pending_segment()`
+  (the capture handoff).
 
 The core tests run with a scripted `VadModel` (`tests/fake_vad.py`), so they need
 no model. The real Silero tests generate a short Spanish utterance with the local
@@ -319,8 +357,10 @@ reason when `piper`, the voice or `ffmpeg` is missing.
 - `src/wake_worker/detectors/` — the `Detector`/`Detection` seam, the test-only
   `EnergyDetector`, `KwsDetector` and `WhisperDetector` (sherpa-onnx and
   faster-whisper are imported only on construction).
-- `src/wake_worker/listener.py` — the `Listener` seam (`feed`/`reset`),
-  `SimpleSegmentListener` (the placeholder energy segmenter) and `VadListener`.
+- `src/wake_worker/listener.py` — the `Listener` seam
+  (`feed`/`reset`/`take_pending_segment`), `SimpleSegmentListener` (the placeholder
+  energy segmenter) and `VadListener`, which pads the detector input and keeps the
+  wake segment for the capture handoff.
 - `src/wake_worker/engines.py` — `EngineSettings` from the environment,
   `build_engine` and the `Engine(listener_factory, transcriber, name)` record.
 - `src/wake_worker/cuda_libs.py` — in-process preload of the venv's pip-installed

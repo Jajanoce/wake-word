@@ -112,6 +112,7 @@ def test_defaults_are_the_documented_values():
     assert settings.device == "auto"
     assert settings.phrase == "Makise"
     assert settings.dev_wav is None
+    assert settings.handoff is True
 
 
 @pytest.mark.parametrize(
@@ -124,13 +125,17 @@ def test_defaults_are_the_documented_values():
         ("WAKE_DEVICE", "cuda", "device", "cuda"),
         ("WAKE_PHRASE", "despierta", "phrase", "despierta"),
         ("WAKE_DEV_WAV", "/audio/dev.wav", "dev_wav", "/audio/dev.wav"),
+        ("WAKE_HANDOFF", "off", "handoff", False),
+        ("WAKE_HANDOFF", "on", "handoff", True),
     ],
 )
 def test_environment_values_reach_the_settings(variable, value, field, expected):
     assert getattr(EngineSettings.from_environment({variable: value}), field) == expected
 
 
-@pytest.mark.parametrize("variable", ["WAKE_ENGINE", "WAKE_WHISPER_MODEL", "WAKE_DEVICE"])
+@pytest.mark.parametrize(
+    "variable", ["WAKE_ENGINE", "WAKE_WHISPER_MODEL", "WAKE_DEVICE", "WAKE_HANDOFF"]
+)
 def test_an_empty_value_uses_the_default(variable):
     assert EngineSettings.from_environment({variable: ""}) == EngineSettings()
 
@@ -141,6 +146,7 @@ def test_an_empty_value_uses_the_default(variable):
         ("WAKE_ENGINE", "stub"),
         ("WAKE_WHISPER_MODEL", "medium"),
         ("WAKE_DEVICE", "tpu"),
+        ("WAKE_HANDOFF", "maybe"),
     ],
 )
 def test_bad_values_name_the_variable_and_its_choices(variable, value):
@@ -149,9 +155,7 @@ def test_bad_values_name_the_variable_and_its_choices(variable, value):
 
     assert variable in str(raised.value)
     assert value in str(raised.value)
-    assert "kws" in str(raised.value) or "base" in str(raised.value) or "auto" in str(
-        raised.value
-    )
+    assert "must be one of" in str(raised.value)
 
 
 def test_settings_are_frozen():

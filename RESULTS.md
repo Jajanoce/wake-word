@@ -148,9 +148,11 @@ with that, the pipeline losses cluster on phrases at the end of the utterance:
 bare "Makise" 10/18, phrase-final 9/21, phrase-initial 19/21, phrase-middle 14/18
 (engine mode: 36/39, 36/39, 35/39, 29/39 — the isolated detector has no such
 weakness). The 3 remaining clips are not explained by this probe. The mechanism is
-KWS-specific and needs a fix in the listener or the segmenter (T7), not in the
-spotter: appending ~0.4 s of zeros to the segment the listener submits would
-recover most of the loss.
+KWS-specific and was fixed in T7 in the listener, not in the spotter: `VadListener`
+now appends 400 ms of zeros to the segment it submits (never to the capture path).
+A post-measurement probe of the same 156 positives (manual pad, same corpus)
+found 102/156 without the pad and 136/156 with it; §4's table was not rerun and
+still shows the pre-padding pipeline TPR.
 
 ### 4.3 False positives
 
@@ -224,10 +226,12 @@ testing the prompt on real audio.
 
 **Use `WAKE_ENGINE=whisper` with `WAKE_WHISPER_MODEL=small` and
 `WAKE_DEVICE=auto` (CUDA `float16`, CPU `int8` fallback) as the default wake
-engine.** Keep KWS as an opt-in low-power engine only after the end-of-phrase
-truncation of §4.2 is fixed and re-measured. This is a change of the
-`engines.EngineSettings` defaults (`kws` and `base` today): it belongs to T7, is not
-applied in this branch, and needs the owner's approval with the targets below.
+engine.** Keep KWS as an opt-in low-power engine: its end-of-phrase truncation
+(§4.2) is fixed in the listener by the 400 ms pad, but the full KWS pipeline has
+not been re-measured. **T7 status:** the `EngineSettings`
+defaults now ship `whisper`/`small`/`auto`; KWS stays an explicit opt-in at
+threshold 0.25 and Whisper still has no confidence gate. The PROPOSED targets
+below still need the owner's approval.
 
 Reasons, in order of weight:
 
@@ -254,6 +258,13 @@ Reasons, in order of weight:
    as responsive as the keyword spotter; small on CPU int8 is not.
 
 ### PROPOSED targets (no numbers were set beforehand; for the owner to approve)
+
+**Post-measurement T7 changes: the table in §4 is unchanged.** `VadListener` now
+appends 400 ms of silence to the detector input (never to the capture path), and
+`capture` reuses the detected wake segment by default (`WAKE_HANDOFF=on`). Both
+landed after this measurement: §4's KWS pipeline TPR (0.667) and every "measured
+now" value below predate them. The 12-clip end-of-phrase test with the padding
+detects 11/12 against 5/12 without it; the full bench was deliberately not rerun.
 
 | target | PROPOSED value | measured now |
 | --- | --- | --- |
@@ -314,6 +325,11 @@ done
 PYTHONPATH=src uv run python -m wake_worker.bench report \
   --runs /mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/bench/run1
 ```
+
+These commands reproduce §4 as measured. They predate the T7 tail padding:
+`VadListener` now appends 400 ms of silence to the detector input by default, so a
+fresh run would produce a different KWS pipeline TPR. The bench was not rerun for
+T7, so §4 remains the pre-padding measurement.
 
 `python -m wake_worker.bench run ... --only pipeline` re-measures just the pipeline
 phase of an existing result file and keeps its stored engine, stream and sweep data

@@ -9,6 +9,7 @@ Settings arrive through environment variables only, never argv:
 | `WAKE_DEVICE` | `auto`, `cpu`, `cuda` | `auto` |
 | `WAKE_PHRASE` | any phrase with a word character | `Makise` |
 | `WAKE_DEV_WAV` | a 16 kHz mono 16-bit WAV path | unset |
+| `WAKE_HANDOFF` | `on`, `off` | `on` |
 
 The defaults are the D-W2 measurement's recommendation (RESULTS.md §6): in that
 corpus whisper-small is the only configuration with no false positive anywhere
@@ -78,6 +79,8 @@ class EngineSettings:
     device: str = "auto"
     phrase: str = "Makise"
     dev_wav: str | None = None
+    handoff: bool = True
+    """T7: reuse the detected wake segment for capture instead of recording."""
 
     @classmethod
     def from_environment(
@@ -90,15 +93,18 @@ class EngineSettings:
         device = source.get("WAKE_DEVICE") or values.device
         phrase = source.get("WAKE_PHRASE") or values.phrase
         dev_wav = source.get("WAKE_DEV_WAV") or None
+        handoff = source.get("WAKE_HANDOFF") or "on"
         _check("WAKE_ENGINE", engine, ENGINES)
         _check("WAKE_WHISPER_MODEL", whisper_model, WHISPER_MODELS)
         _check("WAKE_DEVICE", device, DEVICES)
+        _check("WAKE_HANDOFF", handoff, ("on", "off"))
         return cls(
             engine=engine,
             whisper_model=whisper_model,
             device=device,
             phrase=phrase,
             dev_wav=dev_wav,
+            handoff=handoff == "on",
         )
 
 
