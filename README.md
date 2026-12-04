@@ -226,9 +226,11 @@ first, the staging directory becomes `utsuwa.wake/`, and only then is the old
 directory deleted. An interruption at any point therefore leaves the previous
 complete package or no package at all -- never a directory whose manifest digest
 does not match its entry, and after a successful build the package holds exactly
-the two files. A symlink planted at `run.sh` or `manifest.json` is replaced by
-the rename without its target being written; a symlinked `utsuwa.wake` directory
-is refused with a clear error and exit `1`.
+the two files. A previous package is rebuilt only when it is exactly those two
+regular files: any other entry (a developer's notes, a subdirectory, a symlink --
+including one at `run.sh` or `manifest.json`) is refused with a clear error and
+exit `1`, and the existing directory is left untouched; a symlinked `utsuwa.wake`
+directory is refused the same way.
 
 The entry runs Python with `-P` (safe path, python >= 3.11), so the package data
 directory, which is the launch cwd, never lands on `sys.path`: a `wake_worker`

@@ -215,28 +215,57 @@ def package_bytes(package: Path) -> dict[str, bytes]:
     }
 
 
-def test_a_pre_existing_symlink_is_replaced_without_touching_its_target(tmp_path):
-    """The builder implements replacement: it never writes through a link."""
+def entry_state(path: Path) -> tuple[str, object]:
+    """One comparable snapshot of a package entry: its bytes, target or children."""
+    if path.is_symlink():
+        return ("symlink", os.readlink(path))
+    if path.is_dir():
+        return ("directory", sorted(child.name for child in path.iterdir()))
+    return ("file", path.read_bytes())
+
+
+@pytest.mark.parametrize(
+    "kind,name",
+    [
+        ("file", "notes.txt"),
+        ("directory", "backup"),
+        ("symlink", "backup"),
+        ("symlink", "run.sh"),
+        ("symlink", "manifest.json"),
+    ],
+    ids=["extra-file", "extra-directory", "extra-symlink", "entry-link", "manifest-link"],
+)
+def test_a_package_holding_an_unowned_entry_is_refused(
+    tmp_path, capsys, kind, name
+):
+    """Only exactly the two regular files are rebuilt; anything else is kept."""
     out = tmp_path / "out"
-    package = out / MOD_ID
-    package.mkdir(parents=True)
+    package = builder.build(out)
     sentinel = tmp_path / "sentinel.txt"
     sentinel.write_bytes(b"sentinel bytes")
     os.chmod(sentinel, 0o640)
-    (package / "run.sh").symlink_to(sentinel)
-    (package / "manifest.json").symlink_to(sentinel)
+    planted = package / name
+    if kind == "file":
+        planted.write_bytes(b"developer notes")
+    elif kind == "directory":
+        planted.mkdir()
+        (planted / "note.md").write_text("keep me", encoding="utf-8")
+    else:
+        if planted.exists():
+            planted.unlink()
+        planted.symlink_to(sentinel)
+    before = {path.name: entry_state(path) for path in package.iterdir()}
 
-    rebuilt = builder.build(out)
+    code = builder.main(["--out", str(out)])
 
-    assert rebuilt == package
+    assert code == 1
+    assert name in capsys.readouterr().err
+    assert {path.name: entry_state(path) for path in package.iterdir()} == before
     assert sentinel.read_bytes() == b"sentinel bytes", "a link target was written"
-    assert stat.S_IMODE(sentinel.stat().st_mode) == 0o640, "a link target was chmodded"
-    assert stat.S_ISREG(sentinel.stat().st_mode)
-    for path in package.rglob("*"):
-        assert not path.is_symlink(), f"{path} is still a symlink"
-    assert stat.S_ISREG((package / "run.sh").lstat().st_mode)
-    assert stat.S_ISREG((package / "manifest.json").lstat().st_mode)
-    assert manifest_matches_its_entry(package)
+    assert stat.S_IMODE(sentinel.stat().st_mode) == 0o640
+    assert sorted(path.name for path in out.iterdir()) == [package.name], (
+        "a refused build left scratch behind"
+    )
 
 
 def test_a_symlinked_package_directory_is_refused(tmp_path, capsys):

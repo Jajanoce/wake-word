@@ -169,13 +169,25 @@ def _check_staged(directory: Path, entry_digest: str) -> None:
         )
 
 
+def _unowned_entries(package: Path) -> list[str]:
+    """Entries of an existing package that are not exactly the two owned files."""
+    owned = (ENTRY, MANIFEST)
+    return [
+        path.name
+        for path in sorted(package.iterdir())
+        if path.name not in owned or path.is_symlink() or not path.is_file()
+    ]
+
+
 def _publish(staging: Path, package: Path, root: Path) -> None:
     """Rename the finished staging directory into place, never a partial one.
 
     The old package is renamed aside first and deleted only after the new one is
     in place (and renamed back if that fails), so an interruption leaves either
     the previous complete package or no package at all -- never a directory whose
-    manifest digest does not match its entry.
+    manifest digest does not match its entry. Only a package this build owns
+    (exactly the two regular files) may be replaced: anything else in it is
+    refused untouched, so a developer's notes or a planted link are never lost.
     """
     previous: Path | None = None
     if package.is_symlink():
@@ -183,6 +195,12 @@ def _publish(staging: Path, package: Path, root: Path) -> None:
     if package.exists():
         if not package.is_dir():
             raise BuildError(f"{package} is not a real directory")
+        unowned = _unowned_entries(package)
+        if unowned:
+            raise BuildError(
+                f"{package} holds entries this build does not own: {unowned}; "
+                "move them out first"
+            )
         previous = _fresh_path(root, f".{MOD_ID}.old-")
         _rename(package, previous)
     try:
