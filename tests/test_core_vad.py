@@ -121,3 +121,21 @@ def test_reset_restores_the_initial_streaming_state(silero: SileroVad) -> None:
     first = probabilities(silero, half)
     second = probabilities(silero, half)
     assert first == pytest.approx(second)
+
+
+def test_reusing_the_input_buffer_does_not_change_the_probabilities(
+    silero: SileroVad,
+) -> None:
+    # R3-002/R4-001: the VAD keeps the 64-sample context, so it must copy it
+    # instead of holding a view into the caller's block.
+    samples = speech.utterance()
+    fresh = probabilities(silero, samples)
+
+    silero.reset()
+    reused: list[float] = []
+    block = np.empty(BLOCK_SAMPLES, dtype=np.float32)
+    for offset in range(0, samples.size - samples.size % BLOCK_SAMPLES, BLOCK_SAMPLES):
+        block[:] = samples[offset : offset + BLOCK_SAMPLES]
+        reused.append(silero.probability(block))
+
+    assert reused == pytest.approx(fresh)

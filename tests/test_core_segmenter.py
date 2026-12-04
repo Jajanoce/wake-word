@@ -128,6 +128,42 @@ def test_max_segment_length_forces_a_close() -> None:
     assert np.array_equal(segment.audio, audio[start : 46 * BLOCK])
 
 
+def test_a_forced_split_does_not_repeat_audio_in_the_next_segment() -> None:
+    # R4-002: continuous speech crosses the 0.5 s cap twice. The second segment
+    # must start at the first split (sample 23552), not 600 ms before it, or the
+    # phrase at the cut reaches the detector twice.
+    config = SegmenterConfig(max_segment_s=0.5)
+    probabilities = [0.1] * 30 + [0.6] * 32 + [0.1] * 20
+    audio = ramp(len(probabilities))
+    segmenter = VadSegmenter(fake_vad.ScriptedVad(probabilities), config)
+
+    found = feed(segmenter, audio)
+
+    assert [index for index, _ in found] == [45, 61]
+    first, second = (segment for _, segment in found)
+    first_range = (int(first.audio[0]), int(first.audio[-1]) + 1)
+    second_range = (int(second.audio[0]), int(second.audio[-1]) + 1)
+    assert first_range == (5760, 23552)
+    assert second_range == (23552, 31744)
+    assert second_range[0] == first_range[1]  # contiguous, never overlapping
+
+
+def test_a_natural_close_keeps_the_full_pre_roll() -> None:
+    # The fix only limits the pre-roll after a forced split; a silence close is
+    # unchanged and still starts the full 600 ms before onset.
+    probabilities = [0.1] * 30 + [0.6] * 4 + [0.1] * 12
+    audio = ramp(len(probabilities))
+    segmenter = VadSegmenter(fake_vad.ScriptedVad(probabilities))
+
+    found = feed(segmenter, audio)
+
+    assert [index for index, _ in found] == [43]
+    _, segment = found[0]
+    start = 30 * BLOCK - PRE_ROLL
+    assert start == 5760
+    assert np.array_equal(segment.audio, audio[start : 44 * BLOCK])
+
+
 def test_reset_forgets_the_open_segment_and_the_buffered_audio() -> None:
     # Blocks 0..22 open a segment; after reset the stream restarts at sample 0
     # and only the second burst (blocks 48..50, then silence) may be reported.

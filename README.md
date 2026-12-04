@@ -67,10 +67,16 @@ Importing it is light: `faster_whisper` and `onnxruntime` are imported only when
 - `segmenter.py` — `SegmenterConfig` (legacy thresholds: 0.50/0.35, 96 ms of
   speech, 320 ms of silence, 600 ms pre-roll, 400 ms post-roll, 15 s max) and
   `VadSegmenter.feed(block, now) -> Segment | None`, which closes a segment on
-  silence or at the maximum length and cuts it out of the ring buffer.
-- `matcher.py` — `PhraseMatcher(phrase="Makise", aliases=("maquise",))`:
-  case/accent folding, punctuation stripped, whole words only, returning
+  silence or at the maximum length and cuts it out of the ring buffer. After a
+  forced max-length split the next segment starts at the cut instead of
+  replaying its pre-roll, so no audio reaches the detector twice; the trade-off
+  is that a phrase straddling the split can be missed, which the 15 s cap makes
+  rare.
+- `matcher.py` — `PhraseMatcher(phrase="Makise", aliases=None)`: case/accent
+  folding, punctuation stripped, whole words only, returning
   `Match(word, start, end)`; the phrase is per instance, so S6 can configure it.
+  The legacy `maquise` alias applies only when the phrase normalizes to the
+  default `Makise`; a custom phrase gets only the aliases passed explicitly.
 - `VadListener` in `src/wake_worker/listener.py` — the `Listener` implementation
   that feeds the segmenter and calls the detector once per finished segment.
 

@@ -58,12 +58,24 @@ def test_custom_phrase_replaces_the_default() -> None:
     assert matcher.phrase == "Kasumi"
     assert matcher.match("habla kasumi ahora") == Match(word="Kasumi", start=6, end=12)
     assert matcher.match("dijo Makise") is None
+    assert matcher.match("dijo maquise") is None
     assert PhraseMatcher().match("habla kasumi ahora") is None
 
 
 def test_custom_phrase_accepts_explicit_aliases() -> None:
     matcher = PhraseMatcher("Kasumi", aliases=("kasumí",))
     assert matcher.match("kasumí") == Match(word="Kasumi", start=0, end=6)
+
+
+def test_custom_phrase_does_not_inherit_the_default_alias() -> None:
+    # R3-001: "maquise" belongs to the default phrase only, not to every phrase.
+    assert PhraseMatcher("Kasumi").match("maquise") is None
+    # The default phrase keeps its legacy alias, compared after normalization.
+    assert PhraseMatcher().match("maquise") == Match(word="Makise", start=0, end=7)
+    assert PhraseMatcher("Mákise").match("maquise") is not None
+    # An alias explicitly passed for a custom phrase is still honoured.
+    explicit = PhraseMatcher("Kasumi", aliases=("maquise",))
+    assert explicit.match("maquise") == Match(word="Kasumi", start=0, end=7)
 
 
 @pytest.mark.parametrize("text", ["", "   ", "nada que ver"])

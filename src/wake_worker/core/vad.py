@@ -68,5 +68,7 @@ class SileroVad:
         output, self._h, self._c = self._session.run(
             None, {"input": inputs, "h": self._h, "c": self._c}
         )
-        self._context = window[:, -CONTEXT_SAMPLES:]
+        # The context outlives this call: copy it, or a caller that refills the
+        # same block buffer in place would corrupt the next window.
+        self._context = window[:, -CONTEXT_SAMPLES:].copy()
         return float(np.asarray(output).reshape(-1)[0])
