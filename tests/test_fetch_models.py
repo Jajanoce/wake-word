@@ -1,0 +1,143 @@
+"""Behavior tests for the explicit, offline-by-default model fetch (S3).
+
+`fetch_models` is the only network-touching module. The tests inject a fake
+fetcher, so they never download anything: they pin the requested revision, the
+per-file verification, the refusal to touch an already verified model, and a
+clear failure for a payload that does not match its size or hash.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+from pathlib import Path
+
+import pytest
+
+from wake_worker import fetch_models, models
+
+
+def make_spec(contents: dict[str, bytes] | None = None):
+    data = contents or {"encoder.onnx": b"encoder-bytes", "tokens.txt": b"a 1\n"}
+    files = tuple(
+        models.ModelFile(
+            name=name,
+            size=len(payload),
+            sha256=hashlib.sha256(payload).hexdigest(),
+        )
+        for name, payload in data.items()
+    )
+    spec = models.ModelSpec(
+        name="fake",
+        repo_id="owner/fake-kws",
+        revision="1" * 40,
+        files=files,
+    )
+    return spec, data
+
+
+def fake_fetcher(data: dict[str, bytes], calls: list[tuple[str, str, str]]):
+    def fetch(repo_id: str, filename: str, revision: str, directory: Path) -> Path:
+        calls.append((repo_id, filename, revision))
+        target = Path(directory) / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data[filename])
+        return target
+
+    return fetch
+
+
+def test_download_fetches_every_pinned_file_at_the_pinned_revision(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("WAKE_MODELS_DIR", str(tmp_path))
+    spec, data = make_spec()
+    calls: list[tuple[str, str, str]] = []
+    output = io.StringIO()
+
+    directory = fetch_models.download(
+        spec, fetcher=fake_fetcher(data, calls), stream=output
+    )
+
+    assert directory == tmp_path / "fake"
+    assert calls == [(spec.repo_id, name, spec.revision) for name in data]
+    assert models.verify(spec) == []
+    assert "downloading" in output.getvalue()
+    assert "verified" in output.getvalue()
+
+
+def test_download_refuses_to_touch_an_already_verified_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("WAKE_MODELS_DIR", str(tmp_path))
+    spec, data = make_spec()
+    directory = tmp_path / "fake"
+    directory.mkdir()
+    for name, payload in data.items():
+        (directory / name).write_bytes(payload)
+    output = io.StringIO()
+
+    def must_not_fetch(*_args, **_kwargs):
+        raise AssertionError("the network must not be touched")
+
+    result = fetch_models.download(spec, fetcher=must_not_fetch, stream=output)
+
+    assert result == directory
+    assert "already verified" in output.getvalue()
+
+
+def test_download_rejects_a_payload_that_does_not_match_the_pin(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("WAKE_MODELS_DIR", str(tmp_path))
+    spec, data = make_spec()
+
+    def corrupt(repo_id: str, filename: str, revision: str, directory: Path) -> Path:
+        target = Path(directory) / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"X" * len(data[filename]))
+        return target
+
+    with pytest.raises(fetch_models.DownloadError) as raised:
+        fetch_models.download(spec, fetcher=corrupt, stream=io.StringIO())
+
+    assert "sha256" in str(raised.value)
+    assert models.verify(spec), "a corrupt model must never verify"
+
+
+def test_download_does_not_overwrite_a_corrupt_local_file(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("WAKE_MODELS_DIR", str(tmp_path))
+    spec, data = make_spec()
+    directory = tmp_path / "fake"
+    directory.mkdir()
+    for name, payload in data.items():
+        (directory / name).write_bytes(payload)
+    (directory / "encoder.onnx").write_bytes(b"corrupt")
+    calls: list[tuple[str, str, str]] = []
+
+    with pytest.raises(fetch_models.DownloadError) as raised:
+        fetch_models.download(
+            spec, fetcher=fake_fetcher(data, calls), stream=io.StringIO()
+        )
+
+    assert calls == [], "an existing file is never overwritten"
+    assert "encoder.onnx" in str(raised.value)
+
+
+def test_main_downloads_the_named_model(monkeypatch):
+    downloaded: list[models.ModelSpec] = []
+
+    def fake_download(spec):
+        downloaded.append(spec)
+
+    monkeypatch.setattr(fetch_models, "download", fake_download)
+
+    assert fetch_models.main(["kws"]) == 0
+    assert downloaded == [models.KWS]
+
+
+def test_main_rejects_an_unknown_model_name():
+    with pytest.raises(SystemExit) as raised:
+        fetch_models.main(["whisper"])
+
+    assert raised.value.code == 2
