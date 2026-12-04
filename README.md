@@ -217,6 +217,51 @@ sherpa-onnx 2.0.1 returns only the matched keyword string, no probability, so
 `VadListener` that is the segment's oldest judged sample, so it includes the
 pre-roll and the whole segment.
 
+## Engine bench (D-W2, S5)
+
+`src/wake_worker/bench/` measures the engine choice with local synthetic audio. No
+microphone is ever opened and nothing it generates is committed:
+
+| path | content |
+| --- | --- |
+| `.build-cache/wake/corpus/bench/` | 156 positive clips (12 Spanish sentences with "Makise" at the start, middle, end and bare; 3 speaking rates, 3 gains, clean / white 20 dB SNR / pink 10 dB SNR), 160 negative clips including the confusables (Marisa, máquina, Marquesa, Mackenzie, mi casa, "me quise ir", maquillaje, "qué hace"), 12 noise/silence clips of 10 s, and two 10-minute streams (negative speech with pauses, noise/silence mix), behind a manifest that records every parameter and the sha256 of every array |
+| `.build-cache/wake/bench/<run>/` | raw JSON per configuration: per-clip rows, threshold sweeps, stream detections, resources and hardware |
+
+```sh
+cd wake_worker && source env.sh
+
+# generate or reuse the corpus (deterministic: same seed, same sha256s)
+PYTHONPATH=src uv run python -m wake_worker.bench corpus
+
+# measure one configuration per invocation
+for engine in kws whisper-base-cpu whisper-base-cuda whisper-small-cpu whisper-small-cuda; do
+  PYTHONPATH=src uv run python -m wake_worker.bench run --engine "$engine" \
+    --out /mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/bench/run1
+done
+
+# render the summary table
+PYTHONPATH=src uv run python -m wake_worker.bench report \
+  --runs /mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/bench/run1
+```
+
+Each `run` measures the detector alone (load time, first call, median/p95 inference
+latency, real-time factor, CPU seconds per audio second, peak RSS, GPU memory) and
+then streams the same clips in 512-sample blocks through the real
+`VadListener(VadSegmenter(SileroVad()), detector)`, where it reports detection and
+the audio-time delay from the end of the phrase to the end of the block that
+produced it (VAD silence confirmation only; add the engine inference for wall-clock
+latency). `--pipeline-every N` subsamples the pipeline pass (default 2), `--limit`
+caps the clip count, and `--no-streams` / `--no-sweep` skip the long streams and the
+threshold sweep. An explicit CUDA configuration never falls back: one that cannot
+start is written with its exact error and the command exits 1, so the remaining
+configurations can still run. Corpus and results directories outside
+`.build-cache` are refused, so nothing lands in `/tmp`, the worktree or the home
+directory.
+
+The measured comparison, the recommendation and the proposed targets are in
+[`RESULTS.md`](RESULTS.md). The corpus has one synthetic speaker; it cannot prove
+accents, real microphones, real rooms or TTS suppression.
+
 ## Core package
 
 `src/wake_worker/core/` is the reusable, engine-agnostic core vendored from the
@@ -274,6 +319,9 @@ reason when `piper`, the voice or `ffmpeg` is missing.
 - `src/wake_worker/detectors/whisper.py` — `WhisperEngine` (one loaded model),
   `WhisperDetector` and `WhisperTranscriber`; `faster_whisper` is imported only
   when an engine is constructed.
+- `src/wake_worker/bench/` — the D-W2 bench: deterministic synthetic corpus
+  (`corpus.py`), measurement runner (`run.py`), metric calculators (`metrics.py`)
+  and the `python -m wake_worker.bench corpus|run|report` entry point.
 - `src/wake_worker/core/` — the vendored legacy core: ring buffer, Silero VAD,
   VAD segmenter, phrase matcher (see above).
 - `src/wake_worker/models.py` — the pinned model registry (`ModelSpec`,
