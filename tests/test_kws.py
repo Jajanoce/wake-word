@@ -103,6 +103,33 @@ def test_unsupported_phrases_raise_a_clear_error(phrase):
     assert phrase in str(raised.value) or phrase.strip() in str(raised.value)
 
 
+@requires_model
+def test_a_keyword_line_override_replaces_the_derived_line():
+    detector = KwsDetector(MODEL_DIR, keyword=LEGACY_KEYWORD)
+
+    assert detector.keyword == LEGACY_KEYWORD
+    assert detector.keywords == (LEGACY_KEYWORD,)
+    assert detector.phrase == "Makise"
+    # The default still derives its own line; the override is opt-in only.
+    assert KwsDetector(MODEL_DIR).keyword == DEFAULT_KEYWORD
+
+
+@requires_model
+@pytest.mark.parametrize(
+    "keyword",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("   ", id="blank"),
+        pytest.param("▁zzz @Makise", id="unknown-piece"),
+        pytest.param("▁ma qui se", id="missing-label"),
+        pytest.param("▁ma qui se\n▁ma k i se @Makise", id="two-lines"),
+    ],
+)
+def test_an_invalid_keyword_override_is_rejected(keyword):
+    with pytest.raises(UnsupportedPhraseError):
+        KwsDetector(MODEL_DIR, keyword=keyword)
+
+
 # --- lazy import ----------------------------------------------------------
 
 

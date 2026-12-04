@@ -1,0 +1,261 @@
+"""Behavior tests for the D-W2 bench runner and its metric calculators (S5/T6).
+
+Nothing here loads a model or synthesizes speech: the calculators are pure, the
+pipeline is driven by a scripted listener, and the CLI is exercised on argument
+handling plus the cache-path guard.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from wake_worker import models
+from wake_worker.bench import corpus, metrics, run
+from wake_worker.detectors import Detection
+
+
+# --- percentile and delay -------------------------------------------------
+
+
+def test_percentile_interpolates_and_rejects_empty_input():
+    assert metrics.percentile([1.0, 2.0, 3.0, 4.0], 50.0) == pytest.approx(2.5)
+    assert metrics.percentile([1.0, 2.0, 3.0, 4.0], 0.0) == pytest.approx(1.0)
+    assert metrics.percentile([1.0, 2.0, 3.0, 4.0], 100.0) == pytest.approx(4.0)
+    assert metrics.percentile([5.0], 95.0) == pytest.approx(5.0)
+    assert metrics.percentile([], 50.0) is None
+
+
+def test_delay_summary_reports_milliseconds():
+    summary = metrics.delay_summary([0.5, 0.6, 1.0])
+
+    assert summary["n"] == 3
+    assert summary["median_ms"] == pytest.approx(600.0)
+    assert summary["p95_ms"] >= summary["median_ms"]
+    assert metrics.delay_summary([]) == {"n": 0, "median_ms": None, "p95_ms": None}
+
+
+# --- detection rates ------------------------------------------------------
+
+
+def rows(*items):
+    return [
+        {"label": label, "condition": condition, "hit": hit}
+        for label, condition, hit in items
+    ]
+
+
+def test_summarize_reports_tpr_fnr_and_false_positives_per_condition():
+    summary = metrics.summarize(
+        rows(
+            ("positive", "clean", True),
+            ("positive", "clean", True),
+            ("positive", "white20", False),
+            ("negative", "clean", False),
+            ("negative", "white20", False),
+            ("negative", "clean", True),
+            ("noise", "white", False),
+            ("noise", "silence", True),
+        )
+    )
+
+    assert (summary["positive"]["n"], summary["positive"]["hits"]) == (3, 2)
+    assert summary["positive"]["rate"] == pytest.approx(2 / 3)
+    assert summary["positive"]["miss"] == pytest.approx(1 / 3)
+    assert (summary["negative"]["n"], summary["negative"]["hits"]) == (3, 1)
+    assert summary["negative"]["rate"] == pytest.approx(1 / 3)
+    assert summary["noise"] == {"n": 2, "hits": 1, "rate": pytest.approx(0.5)}
+    # Every label shares the condition bucket, so "clean" covers the three
+    # positives minus one white20 and the three negatives.
+    assert (summary["by_condition"]["clean"]["n"], summary["by_condition"]["clean"]["hits"]) == (4, 3)
+    assert summary["by_condition"]["clean"]["rate"] == pytest.approx(0.75)
+    assert summary["by_condition"]["white20"]["hits"] == 0
+
+
+def test_hourly_rate_and_the_zero_event_upper_bound():
+    assert metrics.per_hour(0, 600.0) == 0.0
+    assert metrics.per_hour(3, 600.0) == pytest.approx(18.0)
+    # Ten minutes of evidence with zero events does not prove a zero rate: the
+    # one-sided 95% Poisson bound is -ln(0.05) / hours.
+    assert metrics.upper_95_per_hour(600.0) == pytest.approx(17.98, abs=0.01)
+    assert metrics.upper_95_per_hour(3600.0) == pytest.approx(2.996, abs=0.001)
+    assert metrics.upper_95_per_hour(0.0) is None
+
+
+# --- pipeline delay -------------------------------------------------------
+
+
+class ScriptedListener:
+    """A listener that reports one detection on its `at`-th block."""
+
+    name = "scripted"
+
+    def __init__(self, at: int | None) -> None:
+        self.at = at
+        self.calls = 0
+
+    def feed(self, block: np.ndarray, *, now: float):
+        self.calls += 1
+        if self.at is not None and self.calls == self.at:
+            return Detection(word="Makise", text="Makise", confidence=1.0, latency_ms=0.0)
+        return None
+
+    def reset(self) -> None:
+        self.calls = 0
+
+
+def clip(speech_s: float = 0.6, lead_s: float = 0.4, index: int = 0) -> corpus.Clip:
+    return corpus.Clip(
+        id=f"clip-{index}",
+        label="positive",
+        text="Makise",
+        rate=1.0,
+        gain_db=0.0,
+        condition="clean",
+        snr_db=None,
+        seed=0,
+        lead_s=lead_s,
+        speech_s=speech_s,
+    )
+
+
+def test_pipeline_delay_runs_from_the_end_of_the_phrase_to_the_end_of_the_block():
+    item = clip(speech_s=0.6, lead_s=0.4)
+    audio = np.zeros(int(2.0 * corpus.SAMPLE_RATE), dtype=np.float32)
+
+    found = run.pipeline_pass(ScriptedListener(at=40), [(item, audio)])
+
+    assert len(found) == 1
+    row = found[0]
+    assert row["id"] == item.id
+    assert row["hit"] is True
+    # 40 blocks x 32 ms = 1.28 s of audio time; the phrase ends at 1.0 s.
+    assert row["delay_ms"] == pytest.approx(280.0)
+    assert row["audio_s"] == pytest.approx(2.0)
+
+
+def test_pipeline_reports_a_miss_and_resets_between_clips():
+    items = [(clip(index=0), np.zeros(16000, dtype=np.float32))]
+    listener = ScriptedListener(at=None)
+
+    found = run.pipeline_pass(listener, items)
+
+    assert found[0]["hit"] is False
+    assert found[0]["delay_ms"] is None
+    assert listener.calls > 0
+
+
+# --- CLI and paths --------------------------------------------------------
+
+
+def test_parse_args_names_the_five_engine_configs():
+    args = run.parse_args(["run", "--engine", "whisper-small-cuda", "--out", "/x"])
+
+    assert args.engine in run.CONFIGS
+    assert run.CONFIGS["whisper-small-cuda"].device == "cuda"
+    assert run.CONFIGS["whisper-base-cpu"].compute_type == "int8"
+    assert run.CONFIGS["kws"].kind == "kws"
+    with pytest.raises(SystemExit):
+        run.parse_args(["run", "--engine", "gpt", "--out", "/x"])
+    with pytest.raises(SystemExit):
+        run.parse_args(["run", "--engine", "kws"])
+
+
+def test_the_output_directory_must_stay_in_the_project_cache(tmp_path):
+    inside = models.PROJECT_CACHE / "bench" / "unit"
+    assert run.resolve_out_dir(inside) == inside
+
+    with pytest.raises(corpus.BenchPathError):
+        run.resolve_out_dir("/tmp/wake-bench")
+    worktree = Path(run.__file__).resolve().parents[3]
+    with pytest.raises(corpus.BenchPathError):
+        run.resolve_out_dir(worktree / "bench-out")
+
+
+def test_main_refuses_a_forbidden_output_before_writing_anything(tmp_path):
+    forbidden = Path("/tmp/wake-bench-should-not-exist")
+
+    assert run.main(["run", "--engine", "kws", "--out", str(forbidden)]) == 2
+    assert not forbidden.exists()
+
+
+# --- report ---------------------------------------------------------------
+
+
+def fake_result(name: str = "kws", device: str = "cpu", tpr: float = 0.9) -> dict:
+    return {
+        "config": {
+            "name": name,
+            "kind": "kws",
+            "device": device,
+            "compute_type": None,
+        },
+        "load_ms": 100.0,
+        "first_call_ms": 20.0,
+        "engine": {
+            "latency_ms": {"median": 3.5, "p95": 5.0},
+            "rtf": 0.001,
+            "cpu_s_per_audio_s": 0.01,
+            "peak_rss_mb": 210.0,
+            "gpu_used_mb": 0.0,
+            "summary": {"positive": {"n": 10, "hits": int(10 * tpr), "rate": tpr}},
+        },
+        "pipeline": {
+            "delay_ms": {"median": 800.0, "p95": 1200.0},
+            "cpu_s_per_audio_s": 0.02,
+            "peak_rss_mb": 220.0,
+            "summary": {
+                "positive": {"n": 10, "hits": 9, "rate": 0.9},
+                "negative": {"n": 10, "hits": 0, "rate": 0.0},
+                "noise": {"n": 12, "hits": 0, "rate": 0.0},
+            },
+        },
+        "streams": {
+            "negative-speech": {
+                "audio_s": 600.0,
+                "detections": 0,
+                "per_hour": 0.0,
+                "upper_95_per_hour": 17.98,
+            },
+            "noise-mix": {
+                "audio_s": 600.0,
+                "detections": 0,
+                "per_hour": 0.0,
+                "upper_95_per_hour": 17.98,
+            },
+        },
+    }
+
+
+def test_the_report_has_one_row_per_run_and_an_honest_upper_bound():
+    text = run.report_markdown([fake_result(), fake_result("whisper-base-cpu", "cpu", 0.8)])
+    lines = [line for line in text.splitlines() if line.startswith("|")]
+
+    assert len(lines) == 2 + 2  # header + separator + two runs
+    assert "kws" in lines[2]
+    assert "whisper-base-cpu" in lines[3]
+    assert "≤" in lines[2] or "17.98" in lines[2]
+
+
+def test_the_report_renders_a_failed_config_instead_of_dropping_it():
+    text = run.report_markdown(
+        [
+            {
+                "config": {"name": "whisper-small-cuda", "kind": "whisper", "device": "cuda"},
+                "error": "RuntimeError: Library libcublas.so.12 is not found",
+            }
+        ]
+    )
+
+    assert "whisper-small-cuda" in text
+    assert "libcublas" in text
+
+
+def test_results_round_trip_through_json(tmp_path):
+    path = tmp_path / "kws.json"
+    run.write_result(path, fake_result())
+
+    assert json.loads(path.read_text(encoding="utf-8"))["config"]["name"] == "kws"

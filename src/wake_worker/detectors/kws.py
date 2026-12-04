@@ -112,6 +112,34 @@ def keyword_lines(phrase: str, model_dir: Path | str) -> tuple[str, ...]:
     return (keyword_line(label, model_dir),)
 
 
+def validated_keyword(keyword: str, model_dir: Path | str) -> str:
+    """Check an explicit sherpa keyword line (`pieces @Label`) against the model.
+
+    The bench compares the model's acoustic spellings at one threshold, so
+    `KwsDetector` accepts a ready-made line; this keeps that override from
+    configuring a keyword whose pieces the model cannot emit. `keyword_lines`
+    stays the default path.
+    """
+    line = keyword.strip()
+    if not line:
+        raise UnsupportedPhraseError("keyword line is empty")
+    if "\n" in line or "\r" in line:
+        raise UnsupportedPhraseError(f"{keyword!r} is not a single line")
+    pieces, separator, label = line.rpartition(" @")
+    if not separator or not label.strip():
+        raise UnsupportedPhraseError(f"{keyword!r} has no trailing `@Label`")
+    tokens = pieces.split()
+    if not tokens:
+        raise UnsupportedPhraseError(f"{keyword!r} has no keyword pieces")
+    vocabulary = _vocabulary(Path(model_dir))
+    missing = [token for token in tokens if token not in vocabulary]
+    if missing:
+        raise UnsupportedPhraseError(
+            f"{keyword!r} uses pieces missing from tokens.txt: {missing!r}"
+        )
+    return line
+
+
 def _one_onnx(model_dir: Path, prefix: str) -> Path:
     matches = sorted(model_dir.glob(f"{prefix}-*.onnx"))
     if len(matches) != 1:
@@ -139,7 +167,9 @@ class KwsDetector:
         *,
         boost: float = DEFAULT_BOOST,
         num_threads: int = 1,
+        keyword: str | None = None,
     ) -> None:
+        """`keyword` replaces the derived line (bench sweeps); defaults unchanged."""
         if not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
             raise ValueError(f"threshold must be in [0, 1], got {threshold!r}")
         if not math.isfinite(boost) or boost <= 0.0:
@@ -151,7 +181,11 @@ class KwsDetector:
         self._phrase = phrase.strip()
         self._threshold = float(threshold)
         self._boost = float(boost)
-        self._keywords = keyword_lines(self._phrase, self._model_dir)
+        self._keywords = (
+            keyword_lines(self._phrase, self._model_dir)
+            if keyword is None
+            else (validated_keyword(keyword, self._model_dir),)
+        )
         self._keyword = self._keywords[0]
         tokens = self._model_dir / "tokens.txt"
         encoder = _one_onnx(self._model_dir, "encoder")
