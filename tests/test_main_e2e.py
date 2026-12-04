@@ -35,6 +35,13 @@ MOD_ID: Final = "utsuwa.wake"
 """The manifest v2 id the worker reports in `ready`."""
 
 
+def clean_environment() -> dict[str, str]:
+    """The parent environment minus `WAKE_*`, so a child starts from the defaults."""
+    return {
+        key: value for key, value in os.environ.items() if not key.startswith("WAKE_")
+    }
+
+
 class ChildHost:
     """A minimal host on the child's real stdout/stdin pipes."""
 
@@ -105,7 +112,7 @@ def test_python_m_wake_worker_speaks_the_seam_over_real_pipes(tmp_path):
         ),
     )
     env = {
-        **os.environ,
+        **clean_environment(),
         "PYTHONPATH": str(SRC_DIR),
         "WAKE_ENGINE": "energy",
         "WAKE_DEV_WAV": str(wav),
@@ -194,7 +201,7 @@ def test_python_m_wake_worker_speaks_the_seam_over_real_pipes(tmp_path):
 def run_launch_failure(tmp_path, **settings) -> subprocess.CompletedProcess[bytes]:
     """Run the worker with no host and return its finished process."""
     env = {
-        **os.environ,
+        **clean_environment(),
         "PYTHONPATH": str(SRC_DIR),
         "WAKE_MODELS_DIR": str(tmp_path),
         **settings,
@@ -209,12 +216,12 @@ def run_launch_failure(tmp_path, **settings) -> subprocess.CompletedProcess[byte
     )
 
 
-def test_a_missing_model_exits_4_before_any_protocol_byte(tmp_path):
-    process = run_launch_failure(tmp_path, WAKE_ENGINE="whisper")
+def test_a_missing_default_model_exits_4_before_any_protocol_byte(tmp_path):
+    process = run_launch_failure(tmp_path)  # no WAKE_* setting: the defaults
 
     assert process.returncode == 4, process.stderr.decode(errors="replace")
     assert process.stdout == b"", "a worker that cannot listen must not write stdout"
-    assert b"whisper-base" in process.stderr
+    assert b"whisper-small" in process.stderr
     assert b"fetch_models" in process.stderr
 
 
@@ -227,22 +234,22 @@ def test_a_bad_engine_setting_exits_4_before_any_protocol_byte(tmp_path):
     assert b"stub" in process.stderr
 
 
-# --- real KWS wake plus Whisper capture -----------------------------------
+# --- real wake plus Whisper capture ---------------------------------------
 
 KWS_PROBLEMS = models.verify(models.KWS)
 BASE_PROBLEMS = models.verify(models.WHISPER_BASE)
+SMALL_PROBLEMS = models.verify(models.WHISPER_SMALL)
 SPEECH_REASON = speech.unavailable_reason()
 
 
-@pytest.mark.skipif(bool(KWS_PROBLEMS), reason="; ".join(KWS_PROBLEMS))
-@pytest.mark.skipif(bool(BASE_PROBLEMS), reason="; ".join(BASE_PROBLEMS))
-@pytest.mark.skipif(SPEECH_REASON is not None, reason=SPEECH_REASON or "")
-def test_kws_wake_then_capture_transcribes_with_whisper(tmp_path):
-    """Two utterances separated by silence: the WAV is replayed faster than real time.
+def drive_wake_then_capture(
+    tmp_path: Path, *, name: str, settings: dict[str, str], engine: str, startup: bytes
+) -> None:
+    """One real wake and one capture; checks the seam frames and the startup log.
 
-    The detector consumes the first utterance and the silence after it; `capture`
-    then reads the second utterance from where the stream stopped. That is why
-    the fixture has two utterances and a wide silence gap between them.
+    Two utterances separated by silence: the WAV is replayed faster than real
+    time. The detector consumes the first utterance and the silence after it;
+    `capture` then reads the second utterance from where the stream stopped.
     """
     samples = np.concatenate(
         [
@@ -253,14 +260,12 @@ def test_kws_wake_then_capture_transcribes_with_whisper(tmp_path):
             synth.silence(1.5),
         ]
     )
-    wav = synth.write_wav(tmp_path / "wake-capture.wav", samples)
+    wav = synth.write_wav(tmp_path / name, samples)
     env = {
-        **os.environ,
+        **clean_environment(),
         "PYTHONPATH": str(SRC_DIR),
-        "WAKE_ENGINE": "kws",
-        "WAKE_WHISPER_MODEL": "base",
         "WAKE_DEV_WAV": str(wav),
-        "WAKE_PHRASE": "Makise",
+        **settings,
     }
     process = subprocess.Popen(
         [sys.executable, "-m", "wake_worker"],
@@ -283,7 +288,7 @@ def test_kws_wake_then_capture_transcribes_with_whisper(tmp_path):
 
         wake = host.read()
         assert wake["type"] == "wake_detected"
-        assert wake["engine"] == "kws"
+        assert wake["engine"] == engine
         assert wake["lease"] == 1
         assert 0.0 <= wake["score"] <= 1.0
 
@@ -317,5 +322,30 @@ def test_kws_wake_then_capture_transcribes_with_whisper(tmp_path):
         if stream is not None:
             stream.close()
 
-    assert b"engine=kws" in stderr
+    assert startup in stderr
     assert b'"type"' not in stderr
+
+
+@pytest.mark.skipif(bool(SMALL_PROBLEMS), reason="; ".join(SMALL_PROBLEMS))
+@pytest.mark.skipif(SPEECH_REASON is not None, reason=SPEECH_REASON or "")
+def test_the_documented_defaults_wake_with_whisper_small(tmp_path):
+    drive_wake_then_capture(
+        tmp_path,
+        name="default-wake-capture.wav",
+        settings={},  # no WAKE_* override: whisper / small / auto from the docs
+        engine="whisper",
+        startup=b"engine=whisper models=whisper-small",
+    )
+
+
+@pytest.mark.skipif(bool(KWS_PROBLEMS), reason="; ".join(KWS_PROBLEMS))
+@pytest.mark.skipif(bool(BASE_PROBLEMS), reason="; ".join(BASE_PROBLEMS))
+@pytest.mark.skipif(SPEECH_REASON is not None, reason=SPEECH_REASON or "")
+def test_the_kws_opt_in_wake_then_capture_transcribes_with_whisper(tmp_path):
+    drive_wake_then_capture(
+        tmp_path,
+        name="wake-capture.wav",
+        settings={"WAKE_ENGINE": "kws", "WAKE_WHISPER_MODEL": "base"},
+        engine="kws",
+        startup=b"engine=kws models=kws,whisper-base",
+    )

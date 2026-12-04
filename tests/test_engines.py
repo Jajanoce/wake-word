@@ -107,8 +107,8 @@ def test_defaults_are_the_documented_values():
     settings = EngineSettings.from_environment({})
 
     assert settings == EngineSettings()
-    assert settings.engine == "kws"
-    assert settings.whisper_model == "base"
+    assert settings.engine == "whisper"
+    assert settings.whisper_model == "small"
     assert settings.device == "auto"
     assert settings.phrase == "Makise"
     assert settings.dev_wav is None
@@ -118,7 +118,9 @@ def test_defaults_are_the_documented_values():
     "variable,value,field,expected",
     [
         ("WAKE_ENGINE", "whisper", "engine", "whisper"),
+        ("WAKE_ENGINE", "kws", "engine", "kws"),
         ("WAKE_WHISPER_MODEL", "small", "whisper_model", "small"),
+        ("WAKE_WHISPER_MODEL", "base", "whisper_model", "base"),
         ("WAKE_DEVICE", "cuda", "device", "cuda"),
         ("WAKE_PHRASE", "despierta", "phrase", "despierta"),
         ("WAKE_DEV_WAV", "/audio/dev.wav", "dev_wav", "/audio/dev.wav"),
@@ -165,14 +167,14 @@ def test_kws_uses_the_pinned_model_and_a_whisper_capture_transcriber(fake_stack)
 
     assert isinstance(engine, Engine)
     assert engine.name == "kws"
-    assert fake_stack["ensured"] == [models.KWS, models.WHISPER_BASE]
+    assert fake_stack["ensured"] == [models.KWS, models.WHISPER_SMALL]
     assert len(fake_stack["kws"]) == 1
     assert fake_stack["kws"][0].args == (Path("/fake/kws"), "despierta")
 
     # Capture after a KWS wake still transcribes with Whisper.
     assert len(FakeWhisperEngine.instances) == 1
     whisper_engine = FakeWhisperEngine.instances[0]
-    assert whisper_engine.model_dir == Path("/fake/whisper-base")
+    assert whisper_engine.model_dir == Path("/fake/whisper-small")
     assert FakeWhisperTranscriber.instance is not None
     assert FakeWhisperTranscriber.instance.engine is whisper_engine
     assert FakeWhisperTranscriber.instance.prompt == "Vocabulario: despierta."
@@ -198,6 +200,8 @@ def test_whisper_loads_one_engine_shared_by_detector_and_transcriber(fake_stack)
     assert FakeWhisperTranscriber.instance.engine is whisper_engine
     listener = engine.listener_factory()
     assert listener.parts[1].engine is whisper_engine
+    # The real detector takes its model_dir positionally; the fake must see it.
+    assert listener.parts[1].args[0] == Path("/fake/whisper-small")
 
 
 def test_auto_is_the_default_device_for_whisper(fake_stack):
@@ -206,9 +210,17 @@ def test_auto_is_the_default_device_for_whisper(fake_stack):
     assert FakeWhisperEngine.instances[0].kwargs["device"] == "auto"
 
 
+def test_the_empty_environment_builds_whisper_small_on_auto(fake_stack):
+    engine = build_engine(EngineSettings.from_environment({}))
+
+    assert engine.name == "whisper"
+    assert fake_stack["ensured"] == [models.WHISPER_SMALL]
+    assert FakeWhisperEngine.instances[0].kwargs["device"] == "auto"
+
+
 @pytest.mark.parametrize(
     "engine_name,missing",
-    [("kws", models.KWS), ("whisper", models.WHISPER_BASE)],
+    [("kws", models.KWS), ("whisper", models.WHISPER_SMALL)],
 )
 def test_a_missing_or_corrupt_model_is_a_launch_config_error(
     monkeypatch, engine_name, missing

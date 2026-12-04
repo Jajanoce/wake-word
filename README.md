@@ -59,11 +59,17 @@ environment only; argv is never read for behavior:
 
 | variable | meaning |
 | --- | --- |
-| `WAKE_ENGINE` | `kws` (default), `whisper`, or `energy`. `kws` is the streaming sherpa-onnx keyword spotter; `whisper` transcribes each VAD segment; `energy` is the test-only placeholder. |
-| `WAKE_WHISPER_MODEL` | `base` (default) or `small`: which pinned CTranslate2 Whisper model the Whisper engine and every capture transcriber use. |
+| `WAKE_ENGINE` | `whisper` (default), `kws`, or `energy`. `whisper` transcribes each VAD segment; `kws` is the opt-in low-power streaming sherpa-onnx keyword spotter; `energy` is the test-only placeholder. |
+| `WAKE_WHISPER_MODEL` | `small` (default) or `base`: which pinned CTranslate2 Whisper model the Whisper engine and every capture transcriber use. |
 | `WAKE_DEVICE` | `auto` (default), `cpu`, or `cuda`. `auto` tries CUDA and falls back to CPU `int8`; an explicit device never falls back. |
 | `WAKE_PHRASE` | S6 wake phrase; defaults to `Makise`. It reaches both real engines, and each derives its hint prompt from it (`Vocabulario: Makise.`). The energy placeholder ignores it. |
 | `WAKE_DEV_WAV` | Developer-only audio: a 16 kHz mono 16-bit WAV replayed block by block through `WavFileSource`. Unset means there is no microphone backend yet, so a `lease_granted` is answered with `error{E_AUDIO_DEVICE}`. |
+
+The defaults follow the D-W2 measurement in [RESULTS.md](RESULTS.md) §6: through
+the VAD pipeline whisper-small kept every wake and produced no false positive in
+that corpus, while KWS lost one utterance in three, so KWS is an explicit opt-in
+(`WAKE_ENGINE=kws`). Whisper gates on the phrase match alone, with no confidence
+threshold; KWS keeps its 0.25 spotter threshold.
 
 Exit codes: `0` clean shutdown (`quit`, end of file, or the host closed the pipe),
 `2` a fatal frame after `ready`, `3` no valid `hello` before the worker was ready,

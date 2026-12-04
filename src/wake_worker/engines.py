@@ -4,11 +4,17 @@ Settings arrive through environment variables only, never argv:
 
 | variable | values | default |
 |---|---|---|
-| `WAKE_ENGINE` | `kws`, `whisper`, `energy` | `kws` |
-| `WAKE_WHISPER_MODEL` | `base`, `small` | `base` |
+| `WAKE_ENGINE` | `kws`, `whisper`, `energy` | `whisper` |
+| `WAKE_WHISPER_MODEL` | `base`, `small` | `small` |
 | `WAKE_DEVICE` | `auto`, `cpu`, `cuda` | `auto` |
 | `WAKE_PHRASE` | any phrase with a word character | `Makise` |
 | `WAKE_DEV_WAV` | a 16 kHz mono 16-bit WAV path | unset |
+
+The defaults are the D-W2 measurement's recommendation (RESULTS.md §6): in that
+corpus whisper-small is the only configuration with no false positive anywhere
+and 100% wake TPR, while KWS loses one pipeline utterance in three, so KWS is an
+explicit opt-in (`WAKE_ENGINE=kws`, threshold 0.25). Whisper gates on the phrase
+match alone: there is no confidence threshold.
 
 `build_engine` verifies and loads the selected model at launch, before the
 handshake, so a missing or corrupt model is a launch failure (exit 4, logged on
@@ -67,8 +73,8 @@ class EngineConfigError(RuntimeError):
 class EngineSettings:
     """Everything `build_engine` needs, read once from the environment."""
 
-    engine: str = "kws"
-    whisper_model: str = "base"
+    engine: str = "whisper"
+    whisper_model: str = "small"
     device: str = "auto"
     phrase: str = "Makise"
     dev_wav: str | None = None
@@ -131,9 +137,12 @@ def _vad_listener(detector: Detector) -> Callable[[], Listener]:
     return build
 
 
-def _whisper_engine(settings: EngineSettings, spec: models.ModelSpec) -> WhisperEngine:
-    return WhisperEngine(
-        _ensure(spec),
+def _whisper_engine(
+    settings: EngineSettings, spec: models.ModelSpec
+) -> tuple[Path, WhisperEngine]:
+    model_dir = _ensure(spec)
+    return model_dir, WhisperEngine(
+        model_dir,
         device=settings.device,
         language=DEFAULT_LANGUAGE,
     )
@@ -159,8 +168,9 @@ def build_engine(settings: EngineSettings) -> Engine:
     whisper_spec = WHISPER_SPECS[settings.whisper_model]
     if settings.engine == "kws":
         detector = KwsDetector(_ensure(models.KWS), phrase=settings.phrase)
+        _, whisper_engine = _whisper_engine(settings, whisper_spec)
         transcriber = WhisperTranscriber(
-            _whisper_engine(settings, whisper_spec),
+            whisper_engine,
             prompt=PROMPT_TEMPLATE.format(phrase=settings.phrase),
         )
         return Engine(
@@ -170,8 +180,10 @@ def build_engine(settings: EngineSettings) -> Engine:
             models_used=(models.KWS.name, whisper_spec.name),
         )
 
-    whisper_engine = _whisper_engine(settings, whisper_spec)
-    detector = WhisperDetector(engine=whisper_engine, phrase=settings.phrase)
+    whisper_dir, whisper_engine = _whisper_engine(settings, whisper_spec)
+    detector = WhisperDetector(
+        whisper_dir, phrase=settings.phrase, engine=whisper_engine
+    )
     return Engine(
         name="whisper",
         listener_factory=_vad_listener(detector),
