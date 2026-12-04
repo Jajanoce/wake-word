@@ -20,8 +20,11 @@ import numpy as np
 import pytest
 
 import synth
+import speech
 import wake_worker
+from wake_worker import models
 from wake_worker import protocol as p
+from wake_worker.core.matcher import normalize
 from wake_worker.sources import SourceError
 
 SRC_DIR: Final = Path(wake_worker.__file__).resolve().parents[1]
@@ -100,6 +103,7 @@ def test_python_m_wake_worker_speaks_the_seam_over_real_pipes(tmp_path):
     env = {
         **os.environ,
         "PYTHONPATH": str(SRC_DIR),
+        "WAKE_ENGINE": "energy",
         "WAKE_DEV_WAV": str(wav),
         "WAKE_PHRASE": "despierta",
     }
@@ -177,4 +181,137 @@ def test_python_m_wake_worker_speaks_the_seam_over_real_pipes(tmp_path):
     # stderr carried the logs, including the configured phrase (S6).
     assert b"despierta" in stderr
     assert b"wake_worker" in stderr
+    assert b'"type"' not in stderr
+
+
+# --- launch failures ------------------------------------------------------
+
+
+def run_launch_failure(tmp_path, **settings) -> subprocess.CompletedProcess[bytes]:
+    """Run the worker with no host and return its finished process."""
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(SRC_DIR),
+        "WAKE_MODELS_DIR": str(tmp_path),
+        **settings,
+    }
+    return subprocess.run(  # noqa: S603 - fixed interpreter, no shell
+        [sys.executable, "-m", "wake_worker"],
+        input=b"",
+        capture_output=True,
+        env=env,
+        cwd=str(SRC_DIR.parent),
+        timeout=TIMEOUT * 4,
+    )
+
+
+def test_a_missing_model_exits_4_before_any_protocol_byte(tmp_path):
+    process = run_launch_failure(tmp_path, WAKE_ENGINE="whisper")
+
+    assert process.returncode == 4, process.stderr.decode(errors="replace")
+    assert process.stdout == b"", "a worker that cannot listen must not write stdout"
+    assert b"whisper-base" in process.stderr
+    assert b"fetch_models" in process.stderr
+
+
+def test_a_bad_engine_setting_exits_4_before_any_protocol_byte(tmp_path):
+    process = run_launch_failure(tmp_path, WAKE_ENGINE="stub")
+
+    assert process.returncode == 4
+    assert process.stdout == b""
+    assert b"WAKE_ENGINE" in process.stderr
+    assert b"stub" in process.stderr
+
+
+# --- real KWS wake plus Whisper capture -----------------------------------
+
+KWS_PROBLEMS = models.verify(models.KWS)
+BASE_PROBLEMS = models.verify(models.WHISPER_BASE)
+SPEECH_REASON = speech.unavailable_reason()
+
+
+@pytest.mark.skipif(bool(KWS_PROBLEMS), reason="; ".join(KWS_PROBLEMS))
+@pytest.mark.skipif(bool(BASE_PROBLEMS), reason="; ".join(BASE_PROBLEMS))
+@pytest.mark.skipif(SPEECH_REASON is not None, reason=SPEECH_REASON or "")
+def test_kws_wake_then_capture_transcribes_with_whisper(tmp_path):
+    """Two utterances separated by silence: the WAV is replayed faster than real time.
+
+    The detector consumes the first utterance and the silence after it; `capture`
+    then reads the second utterance from where the stream stopped. That is why
+    the fixture has two utterances and a wide silence gap between them.
+    """
+    samples = np.concatenate(
+        [
+            synth.silence(0.3),
+            speech.utterance("hola, Makise, ¿me escuchas?"),
+            synth.silence(4.0),
+            speech.utterance("abre la ventana por favor"),
+            synth.silence(1.5),
+        ]
+    )
+    wav = synth.write_wav(tmp_path / "wake-capture.wav", samples)
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(SRC_DIR),
+        "WAKE_ENGINE": "kws",
+        "WAKE_WHISPER_MODEL": "base",
+        "WAKE_DEV_WAV": str(wav),
+        "WAKE_PHRASE": "Makise",
+    }
+    process = subprocess.Popen(
+        [sys.executable, "-m", "wake_worker"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        cwd=str(SRC_DIR.parent),
+    )
+    try:
+        host = ChildHost(process)
+        host.send(p.make_hello(session_token="kws-capture", generation=5))
+        ready = host.read()
+        assert ready["type"] == "ready"
+        assert ready["mod_id"] == "utsuwa-mod-wake"
+        assert host.read() == p.make_status(state="paused")
+
+        host.send(p.make_lease_granted(lease=1, device="default"))
+        assert host.read() == p.make_status(state="listening")
+
+        wake = host.read()
+        assert wake["type"] == "wake_detected"
+        assert wake["engine"] == "kws"
+        assert wake["lease"] == 1
+        assert 0.0 <= wake["score"] <= 1.0
+
+        host.send(p.make_capture())
+        assert host.read() == p.make_status(state="capturing")
+        transcript = host.read()
+        assert transcript["type"] == "propose_transcript"
+        assert transcript["lease"] == 1
+        print(f"capture transcript: {transcript['text']!r}")
+        assert "abre" in normalize(transcript["text"]), transcript
+        assert "ventana" in normalize(transcript["text"]), transcript
+        assert 0.0 <= transcript["confidence"] <= 1.0
+        assert host.read() == p.make_status(state="listening")
+
+        host.send(p.make_lease_revoked(lease=1, reason="user"))
+        assert host.read() == p.make_lease_released(lease=1)
+        assert host.read() == p.make_status(state="paused")
+
+        host.send(p.make_quit())
+        assert host.read() == p.make_status(state="stopped")
+        assert host.read_until_eof() == []
+        assert process.wait(timeout=TIMEOUT) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=TIMEOUT)
+
+    assert process.stderr is not None
+    stderr = process.stderr.read()
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is not None:
+            stream.close()
+
+    assert b"engine=kws" in stderr
     assert b'"type"' not in stderr

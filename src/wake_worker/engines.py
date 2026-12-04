@@ -1,0 +1,182 @@
+"""Engine wiring from environment settings to a listener and a transcriber (S3/S5).
+
+Settings arrive through environment variables only, never argv:
+
+| variable | values | default |
+|---|---|---|
+| `WAKE_ENGINE` | `kws`, `whisper`, `energy` | `kws` |
+| `WAKE_WHISPER_MODEL` | `base`, `small` | `base` |
+| `WAKE_DEVICE` | `auto`, `cpu`, `cuda` | `auto` |
+| `WAKE_PHRASE` | any phrase with a word character | `Makise` |
+| `WAKE_DEV_WAV` | a 16 kHz mono 16-bit WAV path | unset |
+
+`build_engine` verifies and loads the selected model at launch, before the
+handshake, so a missing or corrupt model is a launch failure (exit 4, logged on
+stderr) rather than a protocol event: a worker that cannot listen must never
+claim `ready`.
+
+The real engines share one shape: `VadListener(VadSegmenter(SileroVad()),
+detector)`. Capture always transcribes with Whisper, so a `kws` wake still
+answers `capture` with a Whisper transcript; `whisper` shares the one loaded
+model between its detector and its transcriber. `energy` is the documented
+test-only placeholder and has no transcriber.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Final
+
+from . import models
+from .core import SileroVad, VadSegmenter
+from .detectors import (
+    Detector,
+    EnergyDetector,
+    KwsDetector,
+    WhisperDetector,
+    WhisperEngine,
+    WhisperTranscriber,
+)
+from .detectors.whisper import DEFAULT_LANGUAGE, PROMPT_TEMPLATE
+from .listener import Listener, SimpleSegmentListener, VadListener
+from .worker import Transcriber
+
+ENGINES: Final = ("kws", "whisper", "energy")
+WHISPER_MODELS: Final = ("base", "small")
+DEVICES: Final = ("auto", "cpu", "cuda")
+
+ENERGY_RMS_THRESHOLD: Final = 0.02
+ENERGY_MIN_DURATION_MS: Final = 100.0
+SEGMENT_MIN_BLOCKS: Final = 4
+SEGMENT_MAX_BLOCKS: Final = 96
+
+WHISPER_SPECS: Final = {
+    "base": models.WHISPER_BASE,
+    "small": models.WHISPER_SMALL,
+}
+
+
+class EngineConfigError(RuntimeError):
+    """The settings or the model they select cannot start a worker."""
+
+
+@dataclass(frozen=True, slots=True)
+class EngineSettings:
+    """Everything `build_engine` needs, read once from the environment."""
+
+    engine: str = "kws"
+    whisper_model: str = "base"
+    device: str = "auto"
+    phrase: str = "Makise"
+    dev_wav: str | None = None
+
+    @classmethod
+    def from_environment(
+        cls, environ: Mapping[str, str] | None = None
+    ) -> "EngineSettings":
+        source = os.environ if environ is None else environ
+        values = cls()
+        engine = source.get("WAKE_ENGINE") or values.engine
+        whisper_model = source.get("WAKE_WHISPER_MODEL") or values.whisper_model
+        device = source.get("WAKE_DEVICE") or values.device
+        phrase = source.get("WAKE_PHRASE") or values.phrase
+        dev_wav = source.get("WAKE_DEV_WAV") or None
+        _check("WAKE_ENGINE", engine, ENGINES)
+        _check("WAKE_WHISPER_MODEL", whisper_model, WHISPER_MODELS)
+        _check("WAKE_DEVICE", device, DEVICES)
+        return cls(
+            engine=engine,
+            whisper_model=whisper_model,
+            device=device,
+            phrase=phrase,
+            dev_wav=dev_wav,
+        )
+
+
+def _check(variable: str, value: str, choices: tuple[str, ...]) -> None:
+    if value not in choices:
+        raise EngineConfigError(
+            f"{variable} must be one of {', '.join(choices)}; got {value!r}"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Engine:
+    """The worker's engine seam: what to listen with and what to transcribe with."""
+
+    name: str
+    listener_factory: Callable[[], Listener]
+    transcriber: Transcriber | None = None
+    models_used: tuple[str, ...] = field(default_factory=tuple)
+
+
+def _ensure(spec: models.ModelSpec) -> Path:
+    """The verified model directory, or a launch-time config error."""
+    try:
+        return models.ensure(spec)
+    except models.ModelNotAvailable as exc:
+        raise EngineConfigError(
+            f"{exc}; fetch it with "
+            f"`python -m wake_worker.fetch_models {spec.name}`"
+        ) from exc
+
+
+def _vad_listener(detector: Detector) -> Callable[[], Listener]:
+    def build() -> Listener:
+        return VadListener(VadSegmenter(SileroVad()), detector)
+
+    return build
+
+
+def _whisper_engine(settings: EngineSettings, spec: models.ModelSpec) -> WhisperEngine:
+    return WhisperEngine(
+        _ensure(spec),
+        device=settings.device,
+        language=DEFAULT_LANGUAGE,
+    )
+
+
+def build_engine(settings: EngineSettings) -> Engine:
+    """Load the selected engine; raises `EngineConfigError` before `ready`."""
+    if settings.engine == "energy":
+        detector = EnergyDetector(
+            ENERGY_RMS_THRESHOLD, ENERGY_MIN_DURATION_MS, word=settings.phrase
+        )
+
+        def build_placeholder() -> Listener:
+            return SimpleSegmentListener(
+                detector,
+                ENERGY_RMS_THRESHOLD,
+                SEGMENT_MIN_BLOCKS,
+                SEGMENT_MAX_BLOCKS,
+            )
+
+        return Engine(name="energy", listener_factory=build_placeholder)
+
+    whisper_spec = WHISPER_SPECS[settings.whisper_model]
+    if settings.engine == "kws":
+        detector = KwsDetector(_ensure(models.KWS), phrase=settings.phrase)
+        transcriber = WhisperTranscriber(
+            _whisper_engine(settings, whisper_spec),
+            prompt=PROMPT_TEMPLATE.format(phrase=settings.phrase),
+        )
+        return Engine(
+            name="kws",
+            listener_factory=_vad_listener(detector),
+            transcriber=transcriber,
+            models_used=(models.KWS.name, whisper_spec.name),
+        )
+
+    whisper_engine = _whisper_engine(settings, whisper_spec)
+    detector = WhisperDetector(engine=whisper_engine, phrase=settings.phrase)
+    return Engine(
+        name="whisper",
+        listener_factory=_vad_listener(detector),
+        transcriber=WhisperTranscriber(
+            whisper_engine, prompt=PROMPT_TEMPLATE.format(phrase=settings.phrase)
+        ),
+        models_used=(whisper_spec.name,),
+    )

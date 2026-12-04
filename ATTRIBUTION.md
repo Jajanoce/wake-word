@@ -105,6 +105,32 @@ are never bundled with the mod. The repository's `MODEL_DESCRIPTION.md`,
 `TEST_RESULTS.md`, diagrams and int8 exports were not downloaded (they are outside
 the pinned file list).
 
+## Whisper weights `Systran/faster-whisper-base` and `Systran/faster-whisper-small`
+
+Pinned in `src/wake_worker/models.py` from the legacy
+`research/whisper-wake/model-lock.json`:
+
+| Spec | Repository | Revision | Files | Bytes |
+|---|---|---|---|---|
+| `whisper-base` | `Systran/faster-whisper-base` | `ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66` | config.json, model.bin, tokenizer.json, vocabulary.txt | 147 882 941 |
+| `whisper-small` | `Systran/faster-whisper-small` | `536b0662742c02347bc0e980a01041f333bce120` | config.json, model.bin, tokenizer.json, vocabulary.txt | 486 212 372 |
+
+The lock's `model_sha256` is the sha256 of `model.bin`
+(`d01c3014…a0a6a9` for base, `3e305921…70d671` for small). The byte total is
+exactly the four listed files (the repository's `README.md` and `.gitattributes`
+are not model files and were not fetched). The other three sha256 values were
+observed from the pinned revision and checked against the repository's git blob
+object ids before being recorded in the registry. Both fetches verified all four
+hashes.
+
+License: both model cards declare `license: mit` in their front matter. **Neither
+repository publishes a standalone LICENSE file in its file list**;
+`.gitattributes`, `README.md`, `config.json`, `model.bin`, `tokenizer.json` and
+`vocabulary.txt` are the complete inventory. The MIT label is therefore taken from
+the model card as published, not from an observed license text. The weights are
+converted from `openai/whisper-base` / `openai/whisper-small` and stay in the local
+cache: never committed, never bundled.
+
 ## Planned third-party components
 
 Each row reads "to be confirmed when added": the license is confirmed against the
@@ -112,6 +138,4 @@ installed package metadata or the model card before the dependency or model land
 
 | Component | Role | License | Status |
 |---|---|---|---|
-| `Systran/faster-whisper-base` | ASR weights | MIT | planned; local cache only |
-| `Systran/faster-whisper-small` | ASR weights | MIT | planned; local cache only |
 | Piper voice `es_MX-claude-high` | synthetic speech for the tests and the bench corpus | to be confirmed when added | planned; local file only, never committed |

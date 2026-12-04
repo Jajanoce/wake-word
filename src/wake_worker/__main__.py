@@ -4,54 +4,38 @@ stdout belongs to the protocol from the first statement: `claim_stdout_for_proto
 takes the pipe before anything else, so logging and stray library writes land on
 stderr. Settings arrive through environment variables only; argv is never read for
 behavior.
+
+Engine selection happens before the handshake. A bad setting or a model that is
+missing or does not verify is a launch failure: one `error` line on stderr and
+exit code 4, with no protocol byte written. The host must never receive `ready`
+from a worker that cannot listen.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import logging
-import os
 import sys
 from collections.abc import Callable, Mapping
 from typing import Final
 
-from .detectors import EnergyDetector
-from .listener import Listener, SimpleSegmentListener
+from .engines import EngineConfigError, EngineSettings, build_engine
 from .sources import FrameSource, SourceError, WavFileSource
 from .transport import StdioTransport, claim_stdout_for_protocol
 from .worker import Worker, WorkerConfig
 
 log = logging.getLogger(__name__)
 
-ENERGY_RMS_THRESHOLD: Final = 0.02
-ENERGY_MIN_DURATION_MS: Final = 100.0
-SEGMENT_MIN_BLOCKS: Final = 4
-SEGMENT_MAX_BLOCKS: Final = 96
-"""The test-only energy engine, a documented placeholder until T4/T5 land."""
+EXIT_BAD_ENGINE_CONFIG: Final = 4
+"""The selected engine or model cannot start; stdout carried no protocol bytes."""
 
 LOG_FORMAT: Final = "wake_worker %(levelname)s %(name)s: %(message)s"
 
 
 def config_from_environment(environ: Mapping[str, str] | None = None) -> WorkerConfig:
-    """Build the config from the environment; `WAKE_PHRASE` is S6's setting."""
-    source = os.environ if environ is None else environ
-    base = WorkerConfig()
-    phrase = source.get("WAKE_PHRASE") or base.phrase
-    return dataclasses.replace(base, phrase=phrase)
-
-
-def make_listener_factory(config: WorkerConfig) -> Callable[[], Listener]:
-    """The energy engine stack: the phrase is carried for the real engines."""
-
-    def build() -> Listener:
-        detector = EnergyDetector(
-            ENERGY_RMS_THRESHOLD, ENERGY_MIN_DURATION_MS, word=config.phrase
-        )
-        return SimpleSegmentListener(
-            detector, ENERGY_RMS_THRESHOLD, SEGMENT_MIN_BLOCKS, SEGMENT_MAX_BLOCKS
-        )
-
-    return build
+    """Build the worker config from the environment; `WAKE_PHRASE` is S6's setting."""
+    settings = EngineSettings.from_environment(environ)
+    return dataclasses.replace(WorkerConfig(), phrase=settings.phrase)
 
 
 def make_source_factory(dev_wav: str | None) -> Callable[[str], FrameSource]:
@@ -70,16 +54,27 @@ def main() -> int:
     protocol_fd = claim_stdout_for_protocol()
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format=LOG_FORMAT)
     transport = StdioTransport(0, protocol_fd)
-    config = config_from_environment()
-    dev_wav = os.environ.get("WAKE_DEV_WAV") or None
+    try:
+        settings = EngineSettings.from_environment()
+        engine = build_engine(settings)
+    except EngineConfigError as exc:
+        log.error("engine configuration failed: %s", exc)
+        transport.close()
+        return EXIT_BAD_ENGINE_CONFIG
+    config = dataclasses.replace(WorkerConfig(), phrase=settings.phrase)
     log.info(
-        "starting mod_id=%s phrase=%r dev_wav=%r", config.mod_id, config.phrase, dev_wav
+        "starting engine=%s models=%s phrase=%r dev_wav=%r",
+        engine.name,
+        ",".join(engine.models_used) or "none",
+        config.phrase,
+        settings.dev_wav,
     )
     worker = Worker(
         transport=transport,
         config=config,
-        source_factory=make_source_factory(dev_wav),
-        listener_factory=make_listener_factory(config),
+        source_factory=make_source_factory(settings.dev_wav),
+        listener_factory=engine.listener_factory,
+        transcriber=engine.transcriber,
     )
     try:
         return worker.run()

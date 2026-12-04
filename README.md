@@ -14,7 +14,7 @@ Python 3.12 is managed by uv and every uv/HF cache lives in the project SSD cach
 
 ```sh
 source env.sh
-uv sync
+uv sync                 # add `--extra gpu` for the pip CUDA runtime wheel
 uv run pytest -q
 ```
 
@@ -30,32 +30,48 @@ environment only; argv is never read for behavior:
 
 | variable | meaning |
 | --- | --- |
-| `WAKE_PHRASE` | S6 wake phrase; defaults to `Makise`. Carried to the engines, so the energy placeholder ignores it. |
+| `WAKE_ENGINE` | `kws` (default), `whisper`, or `energy`. `kws` is the streaming sherpa-onnx keyword spotter; `whisper` transcribes each VAD segment; `energy` is the test-only placeholder. |
+| `WAKE_WHISPER_MODEL` | `base` (default) or `small`: which pinned CTranslate2 Whisper model the Whisper engine and every capture transcriber use. |
+| `WAKE_DEVICE` | `auto` (default), `cpu`, or `cuda`. `auto` tries CUDA and falls back to CPU `int8`; an explicit device never falls back. |
+| `WAKE_PHRASE` | S6 wake phrase; defaults to `Makise`. It reaches both real engines, and each derives its hint prompt from it (`Vocabulario: Makise.`). The energy placeholder ignores it. |
 | `WAKE_DEV_WAV` | Developer-only audio: a 16 kHz mono 16-bit WAV replayed block by block through `WavFileSource`. Unset means there is no microphone backend yet, so a `lease_granted` is answered with `error{audio_open_failed}`. |
 
 Exit codes: `0` clean shutdown (`quit`, end of file, or the host closed the pipe),
-`2` a fatal frame after `ready`, `3` no valid `hello` before the worker was ready.
+`2` a fatal frame after `ready`, `3` no valid `hello` before the worker was ready,
+`4` the selected engine or model cannot start (a bad `WAKE_*` value, a missing or
+corrupt model, or an explicit `cuda` that cannot start). Exit 4 happens before
+`ready`: stderr carries one `engine configuration failed` line and stdout carries
+no protocol byte, because a worker that cannot listen must never claim the seam.
 Everything else goes to stderr as `logging` output; nothing is ever printed.
 
 v0 limitations, all deliberate:
 
 - Transcription runs synchronously inside the single loop, so a slow ASR engine
 delays `ping` for the length of one inference. A later task threads it.
-- The wake engine wired into the process is still the energy placeholder
-(`EnergyDetector` plus `SimpleSegmentListener`); it detects a loud segment, not
-the phrase. T3 added the VAD segmenter and `VadListener`, and T4 added the real
-`KwsDetector`, but the process is not wired to them yet; T5 connects the engines
-to the worker.
+- The `energy` engine (a loud-segment placeholder) is test-only; the process now
+tests the selected model and loads the real engine at launch. A capture with the
+`energy` engine has no transcriber, so it answers `error{engine_failed}` exactly as
+before; `kws` and `whisper` captures transcribe with Whisper.
 - Capture endpointing uses a fixed block-RMS threshold
 (`worker.CAPTURE_SILENCE_RMS`), not a VAD.
+- The first CUDA inference after a fresh boot can be several hundred milliseconds
+longer: CTranslate2 4.9.2 ships the sm_120 kernels but the driver still pays its
+one-time module/JIT load.
 - When the developer WAV runs out, the stream stays open but is no longer read;
 the worker keeps answering host messages and a `capture` is discarded.
 
 ## Wake engines
 
-`src/wake_worker/detectors/` holds the `Detector` seam and its implementations.
-`EnergyDetector` is the test-only placeholder. `KwsDetector` is the real engine:
-a sherpa-onnx streaming zipformer keyword spotter, CPU only, one inference thread.
+`src/wake_worker/detectors/` holds the `Detector` seam and its implementations:
+`EnergyDetector` (test-only placeholder), `KwsDetector` (streaming sherpa-onnx
+zipformer, CPU only) and `WhisperDetector` (faster-whisper over one VAD segment).
+`src/wake_worker/engines.py` turns the `WAKE_*` environment into a listener
+factory plus the capture transcriber, and verifies/loads the model before the
+handshake. The real engines share one listener shape:
+`VadListener(VadSegmenter(SileroVad()), detector)`. Capture always transcribes
+with Whisper: a `kws` wake loads the configured Whisper model too, so
+`capture` → `propose_transcript` works after a keyword wake. The `whisper` engine
+loads exactly one model and shares it between its detector and its transcriber.
 
 ### KWS model fetch
 
@@ -84,7 +100,78 @@ Piper TTS keyword augmentation. **Do not redistribute or bundle the weights**:
 keep them in the local cache and never commit them. `ATTRIBUTION.md` records the
 exact wording observed in the repository and in the legacy lab.
 
-### Phrase, confidence and latency
+### Whisper model fetch
+
+Two pinned CTranslate2 builds of OpenAI Whisper are in the same registry
+(`models.WHISPER_BASE`, `models.WHISPER_SMALL`) and the same CLI:
+
+```sh
+source env.sh
+PYTHONPATH=src uv run python -m wake_worker.fetch_models whisper-base
+PYTHONPATH=src uv run python -m wake_worker.fetch_models whisper-small
+```
+
+The pinned file set is exactly the four files the legacy
+`research/whisper-wake/model-lock.json` counts in its `bytes` total: `model.bin`,
+`config.json`, `tokenizer.json` and `vocabulary.txt`. `model.bin` uses the lock's
+sha256; the other three hashes were observed from the same pinned revision and
+checked against the repository's git blob object ids. The repository's
+`README.md` and `.gitattributes` are not fetched. Verified sizes: base
+147 882 941 B; small 486 212 372 B. Both model cards declare `license: mit` and
+neither repository publishes a standalone LICENSE file (see `ATTRIBUTION.md`).
+The models are never committed and runtime code never touches the network: the
+engine loads the verified cache directory with `local_files_only=True`.
+
+### Whisper detector and transcriber
+
+`WhisperDetector(model_dir, phrase="Makise", device="auto",
+compute_type=None, language="es")` transcribes one VAD segment greedily (`beam_size=1`,
+`temperature=0.0`, `condition_on_previous_text=False`, no timestamps) with the
+phrase hint prompt `Vocabulario: <phrase>.`, runs the core `PhraseMatcher` on the
+transcript and returns `Detection(word=phrase, text=transcript, confidence,
+latency_ms)`. `confidence` is `exp(mean(segment.avg_logprob))` over the non-empty
+segments: the geometric mean token probability, clamped to 0..1 (a missing, NaN
+or `-inf` logprob gives 0.0). Empty or near-silent audio (RMS ≤ 0.001, about
+−60 dBFS) returns `("", 0.0)` without running the model.
+
+`WhisperTranscriber` implements the worker's `Transcriber` and returns the same
+`(text, confidence)`. Built as `WhisperTranscriber(detector.engine)` it shares the
+already-loaded model, so `WAKE_ENGINE=whisper` holds exactly one model in memory;
+the capture path in every real engine passes the same phrase prompt.
+
+Device handling matches the legacy lab's strictness: `auto` tries CUDA
+`float16` and only then CPU `int8` (recording `actual_device`,
+`actual_compute_type` and the CUDA error on `WhisperEngine`); an explicit `cuda`
+raises `WhisperStartupError` instead of silently falling back, and the worker
+exits 4.
+
+### GPU notes (observed on this machine)
+
+The only CUDA installation is the pip wheel inside `.venv`:
+`uv sync --extra gpu` installs `nvidia-cublas-cu12 12.9.3.13` and its dependency
+`nvidia-cuda-nvrtc-cu12 12.9.86` (639 MiB download, ~1.1 GiB installed). No system
+CUDA, driver or `PATH`/`LD_LIBRARY_PATH` change is involved.
+CTranslate2 4.9.2 `dlopen`s `libcublas.so.12` by soname from a directory the
+loader does not search, so `wake_worker.cuda_libs.preload_cuda_libraries()` maps
+every `nvidia/*/lib/*.so*` file with `ctypes.CDLL(..., RTLD_GLOBAL)` before the
+first CUDA call. Without it the first inference fails with
+`RuntimeError: Library libcublas.so.12 is not found or cannot be loaded`.
+CTranslate2 4.9.2 references no cuDNN symbol, so cuDNN is not installed.
+
+Observed with an RTX 5070 Ti (driver 620.85.02): `WAKE_DEVICE=cuda` loads
+`cuda/float16`, the wheel contains the sm_120 kernels, and the first inference of
+a 2.5 s utterance took ~419 ms (driver warm-up) while the next took ~15 ms.
+`WAKE_DEVICE=auto` remains the default; on a machine without the NVIDIA wheel the
+CUDA attempt fails, is logged, and CPU `int8` is used.
+
+Smoke measurements on the Piper fixture (`tests/speech.py`, ~2.5 s, one
+utterance): base CPU `int8` 259 ms / score 0.788; small CPU `int8` 672 ms /
+0.840; base CUDA `float16` 15 ms steady (419 ms first) / 0.786. All three
+transcribed "Hola, Makise, me escuchas."; the base CPU detector returned 0
+detections on phrase-free speech, silence and low noise. These are smoke values,
+not the D-W2 benchmark (T6).
+
+### KWS phrase, confidence and latency
 
 `KwsDetector(model_dir, phrase="Makise", threshold=0.25)` defaults to the S6
 phrase. The legacy diagnosis (`research/makise-kws/DIAGNOSIS.md` in the read-only
@@ -147,9 +234,17 @@ reason when `piper`, the voice or `ffmpeg` is missing.
 - `src/wake_worker/sources.py` — 16 kHz mono float32 audio in 512-sample blocks:
   `SyntheticSource` for tests, `WavFileSource` for the developer-only E2E setting.
 - `src/wake_worker/detectors/` — the `Detector`/`Detection` seam, the test-only
-  `EnergyDetector`, and `KwsDetector` (sherpa-onnx imported only on construction).
+  `EnergyDetector`, `KwsDetector` and `WhisperDetector` (sherpa-onnx and
+  faster-whisper are imported only on construction).
 - `src/wake_worker/listener.py` — the `Listener` seam (`feed`/`reset`),
   `SimpleSegmentListener` (the placeholder energy segmenter) and `VadListener`.
+- `src/wake_worker/engines.py` — `EngineSettings` from the environment,
+  `build_engine` and the `Engine(listener_factory, transcriber, name)` record.
+- `src/wake_worker/cuda_libs.py` — in-process preload of the venv's pip-installed
+  NVIDIA runtime libraries (no environment or system change).
+- `src/wake_worker/detectors/whisper.py` — `WhisperEngine` (one loaded model),
+  `WhisperDetector` and `WhisperTranscriber`; `faster_whisper` is imported only
+  when an engine is constructed.
 - `src/wake_worker/core/` — the vendored legacy core: ring buffer, Silero VAD,
   VAD segmenter, phrase matcher (see above).
 - `src/wake_worker/models.py` — the pinned model registry (`ModelSpec`,
@@ -162,11 +257,13 @@ reason when `piper`, the voice or `ffmpeg` is missing.
   stderr logging, reads the environment, and exits with `Worker.run()`'s code.
 - `tests/` — behavior tests, written test-first; `tests/synth.py` generates the
   synthetic audio (silence, tone, noise, speech-like burst), `tests/speech.py`
-  generates the Piper speech fixture for the real VAD tests, `tests/fake_vad.py`
-  is the scripted `VadModel`, `tests/fake_host.py` is the fake host plus the
-  scripted audio source it feeds, and `tests/test_main_e2e.py` drives a real
-  `python -m wake_worker` over pipes. `tests/test_models.py` and
+  generates the Piper speech fixture for the real VAD/Whisper tests,
+  `tests/fake_vad.py` is the scripted `VadModel`, `tests/fake_host.py` is the fake
+  host plus the scripted audio source it feeds, and `tests/test_main_e2e.py`
+  drives a real `python -m wake_worker` over pipes (KWS wake plus Whisper capture,
+  and the exit-4 launch failures). `tests/test_models.py` and
   `tests/test_fetch_models.py` use fake files and an injected fetcher (no
-  network); `tests/test_kws.py` runs the real model and skips with an explicit
-  reason when it is absent.
+  network); `tests/test_engines.py` replaces the heavy constructors;
+  `tests/test_kws.py` and `tests/test_whisper.py` run the real models and skip
+  with an explicit reason when one is absent.
 - `ATTRIBUTION.md` — legacy-code origin and third-party licenses.
