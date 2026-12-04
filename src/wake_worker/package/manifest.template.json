@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 2,
+  "kind": "process",
+  "id": "utsuwa.wake",
+  "version": "0.1.0",
+  "hostApi": {"min": "1.0.0", "max": "1.0.0"},
+  "entry": "run.sh",
+  "platforms": [
+    {
+      "os": "linux",
+      "arch": "x86_64",
+      "digest": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ],
+  "capabilities": ["audio.frames", "conversation.intent", "status.publish"],
+  "settings": {
+    "phrase": {"type": "string", "maxLength": 64, "default": "Makise"},
+    "engine": {"type": "enum", "values": ["whisper", "kws"], "default": "whisper"},
+    "whisper_model": {"type": "enum", "values": ["base", "small"], "default": "small"},
+    "device": {"type": "enum", "values": ["auto", "cpu", "cuda"], "default": "auto"},
+    "handoff": {"type": "boolean", "default": true},
+    "dev_wav_path": {"type": "string", "maxLength": 2048, "default": ""},
+    "models_dir": {"type": "string", "maxLength": 2048, "default": ""}
+  }
+}

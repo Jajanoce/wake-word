@@ -8,6 +8,7 @@ and that the configured phrase reached the worker.
 
 from __future__ import annotations
 
+import json
 import os
 import select
 import subprocess
@@ -444,3 +445,214 @@ def test_the_kws_opt_in_wake_then_capture_transcribes_with_whisper(tmp_path):
         engine="kws",
         startup=b"engine=kws models=kws,whisper-base",
     )
+
+
+# --- an empty environment: the host's launch (I3a/A.3) --------------------
+
+EMPTY_ENV: Final[dict[str, str]] = {}
+"""`env={}`: exactly the host's launch environment (A.3) -- no PATH and no HOME."""
+
+SETTINGS: Final = "settings.json"
+
+
+def empty_environment_command() -> list[str]:
+    """`python -m wake_worker` with no environment variable at all.
+
+    `-I` also ignores every PYTHON* variable and the user site, so this run
+    proves the worker needs none of them. The module path is inserted by a `-c`
+    bootstrap instead of PYTHONPATH; argv is never read by the worker.
+    """
+    bootstrap = (
+        "import runpy, sys; "
+        f"sys.path.insert(0, {str(SRC_DIR)!r}); "
+        "runpy.run_module('wake_worker', run_name='__main__')"
+    )
+    return [sys.executable, "-I", "-c", bootstrap]
+
+
+def write_settings(data_dir: Path, values: dict[str, Any], **envelope: Any) -> Path:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    document = {
+        "schemaVersion": 1,
+        "modId": MOD_ID,
+        "values": values,
+        **envelope,
+    }
+    path = data_dir / SETTINGS
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+def spawn_without_environment(data_dir: Path) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(  # noqa: S603 - fixed interpreter, no shell
+        empty_environment_command(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=EMPTY_ENV,
+        cwd=str(data_dir),
+    )
+
+
+def finish(process: subprocess.Popen[bytes]) -> bytes:
+    """Kill a stuck child, then collect its stderr."""
+    if process.poll() is None:
+        process.kill()
+    process.wait(timeout=TIMEOUT)
+    stderr = process.stderr.read() if process.stderr is not None else b""
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is not None:
+            stream.close()
+    return stderr
+
+
+def run_without_environment(data_dir: Path) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(  # noqa: S603 - fixed interpreter, no shell
+        empty_environment_command(),
+        input=b"",
+        capture_output=True,
+        env=EMPTY_ENV,
+        cwd=str(data_dir),
+        timeout=TIMEOUT * 4,
+    )
+
+
+def drive_ready_wake_quit(host: ChildHost, *, engine: str) -> dict[str, Any]:
+    """The seam path every empty-environment run must reach, from the file only."""
+    host.send(p.make_hello(session_token=TOKEN, generation=3))
+    ready = host.read()
+    assert ready["type"] == "ready"
+    assert ready["mod_id"] == MOD_ID
+    assert host.read() == p.make_status(state="paused")
+
+    host.send(p.make_lease_granted(lease=1, device="default"))
+    assert host.read() == p.make_status(state="listening")
+
+    wake = host.read()
+    assert wake["type"] == "wake_detected"
+    assert wake["engine"] == engine
+    assert wake["lease"] == 1
+
+    host.send(p.make_lease_revoked(lease=1, reason="user"))
+    assert host.read() == p.make_lease_released(lease=1)
+    assert host.read() == p.make_status(state="paused")
+
+    host.send(p.make_quit())
+    assert host.read() == p.make_status(state="stopped")
+    return wake
+
+
+def test_the_settings_file_alone_starts_and_wakes_with_an_empty_environment(tmp_path):
+    audio = tmp_path / "audio"
+    audio.mkdir()
+    wav = synth.write_wav(
+        audio / "utterance.wav",
+        np.concatenate([synth.silence(0.3), synth.speech_like(0.6), synth.silence(1.0)]),
+    )
+    data_dir = tmp_path / "data"
+    write_settings(
+        data_dir,
+        {"engine": "energy", "phrase": "despierta", "dev_wav_path": str(wav)},
+    )
+    before = sorted(path.name for path in data_dir.iterdir())
+
+    process = spawn_without_environment(data_dir)
+    try:
+        host = ChildHost(process)
+        drive_ready_wake_quit(host, engine="energy")
+        assert host.read_until_eof() == []
+        assert process.wait(timeout=TIMEOUT) == 0
+    finally:
+        stderr = finish(process)
+
+    assert b"engine=energy" in stderr, "energy can only come from the settings file"
+    assert b"despierta" in stderr
+    assert b"settings:" in stderr
+    assert b"loaded" in stderr
+    assert b"Traceback" not in stderr
+    assert b'"type"' not in stderr
+    assert sorted(path.name for path in data_dir.iterdir()) == before, (
+        "the worker must not write to its cwd"
+    )
+
+
+@pytest.mark.skipif(bool(SMALL_PROBLEMS), reason="; ".join(SMALL_PROBLEMS))
+@pytest.mark.skipif(SPEECH_REASON is not None, reason=SPEECH_REASON or "")
+def test_the_settings_file_alone_runs_whisper_small_with_an_empty_environment(tmp_path):
+    wav = synth.write_wav(
+        tmp_path / "one-breath.wav",
+        np.concatenate(
+            [
+                synth.silence(0.4),
+                speech.utterance("Makise, abre la ventana por favor."),
+                synth.silence(2.0),
+            ]
+        ),
+    )
+    data_dir = tmp_path / "data"
+    write_settings(
+        data_dir,
+        {
+            "whisper_model": "small",
+            "models_dir": str(models.resolve_root()),
+            "dev_wav_path": str(wav),
+        },
+    )
+    before = sorted(path.name for path in data_dir.iterdir())
+
+    process = spawn_without_environment(data_dir)
+    try:
+        host = ChildHost(process)
+        drive_ready_wake_quit(host, engine="whisper")
+        assert host.read_until_eof() == []
+        assert process.wait(timeout=TIMEOUT * 2) == 0
+    finally:
+        stderr = finish(process)
+
+    assert b"engine=whisper models=whisper-small" in stderr
+    assert b"settings:" in stderr and b"loaded" in stderr
+    assert b"Traceback" not in stderr
+    assert sorted(path.name for path in data_dir.iterdir()) == before
+
+
+def test_a_missing_model_setting_fails_closed_with_an_empty_environment(tmp_path):
+    data_dir = tmp_path / "data"
+    empty_models = tmp_path / "empty-models"
+    empty_models.mkdir()
+    write_settings(data_dir, {"models_dir": str(empty_models)})
+
+    process = run_without_environment(data_dir)
+
+    assert process.returncode == 4, process.stderr.decode(errors="replace")
+    assert process.stdout == b"", "a worker that cannot listen must not write stdout"
+    assert b"settings:" in process.stderr and b"loaded" in process.stderr
+    assert str(empty_models / "whisper-small").encode() in process.stderr
+    assert b"Traceback" not in process.stderr
+
+
+def test_an_invalid_settings_file_uses_the_defaults_with_an_empty_environment(tmp_path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / SETTINGS).write_text('{"schemaVersion": 9}', encoding="utf-8")
+
+    process = run_without_environment(data_dir)
+
+    assert process.returncode == 4, process.stderr.decode(errors="replace")
+    assert process.stdout == b""
+    assert b"settings:" in process.stderr and b"invalid" in process.stderr
+    # The defaults (whisper/small) are what fails closed, at the cwd models root.
+    assert str(data_dir / "models" / "whisper-small").encode() in process.stderr
+    assert b"Traceback" not in process.stderr
+
+
+def test_a_missing_settings_file_uses_the_defaults_with_an_empty_environment(tmp_path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    process = run_without_environment(data_dir)
+
+    assert process.returncode == 4, process.stderr.decode(errors="replace")
+    assert process.stdout == b""
+    assert b"settings:" in process.stderr and b"not found" in process.stderr
+    assert str(data_dir / "models" / "whisper-small").encode() in process.stderr
+    assert b"Traceback" not in process.stderr

@@ -43,8 +43,13 @@ constant or field can drift silently.
 | §8 shutdown: `quit` → `status{stopped}` → exit 0 | conforms; grace and the signals are host-side |
 | §9 stderr: logs only; `WAKE_*` output is a Wake Word convention, not a seam requirement | conforms |
 | §10 host-side parameters (handshake timeout, `ping` cadence, grace, capture timeout) | not fixed by the spec; the worker owns `hello_timeout_s` and answers `ping` at once |
-| §11 manifest v2 | the worker reports `mod_id` `utsuwa.wake` and must match the manifest `id`; the manifest itself is T7/T8 |
+| §11 manifest v2 | the developer package (`src/wake_worker/package/`) carries the manifest with id `utsuwa.wake` = `ready.mod_id`, one `linux` platform row and the digest of its entry |
 | §12 and Appendix A: the 17 golden vectors | reproduced byte for byte, including the `ready`/`pong`/`lease_released` frames the worker emits |
+
+The seam carries **no settings**: the host writes `settings.json` into the package
+data directory (the worker's cwd) before each launch, outside the wire, and the
+worker reads it once at startup. That is the supervisor decision of T8a; the
+manifest's `settings` describes those values for the host UI (§11).
 
 Worker failure → wire code: audio open/read failure → `E_AUDIO_DEVICE`; wake
 engine or ASR failure (and a capture with no transcriber) → `E_MODEL`; a second
@@ -54,8 +59,53 @@ those mod-side choices open (§14).
 
 ## Running the worker
 
-`python -m wake_worker` speaks the seam on stdout. Settings come from the
-environment only; argv is never read for behavior:
+`python -m wake_worker` speaks the seam on stdout. Settings come from a file the
+host writes (`settings.json`, below) and, only as a developer fallback when that
+file is missing or invalid, from the environment. argv is never read for
+behavior.
+
+### The settings file (`settings.json`, T8a)
+
+The host writes one JSON document into the package data directory, which is the
+worker's cwd, before every launch:
+
+```json
+{"schemaVersion": 1, "modId": "utsuwa.wake", "values": {"phrase": "Makise"}}
+```
+
+The worker reads exactly `<cwd>/settings.json` -- a relative path, no other
+location, no search upwards, and **no hot reload** (a change needs a restart).
+The envelope is strict: only `schemaVersion`, `modId` and `values`, with
+`schemaVersion` exactly `1` and `modId` exactly `utsuwa.wake`. Every `values` key
+is optional inside a valid file:
+
+| key | type | default | meaning |
+| --- | --- | --- | --- |
+| `phrase` | string, 1..64 characters after trim | `"Makise"` | S6 wake phrase |
+| `engine` | `whisper`, `kws` | `"whisper"` | wake engine; `energy` is accepted for tests only and never advertised |
+| `whisper_model` | `base`, `small` | `"small"` | CTranslate2 model for the Whisper engine and every capture |
+| `device` | `auto`, `cpu`, `cuda` | `"auto"` | `auto` tries CUDA `float16` and falls back to CPU `int8` |
+| `handoff` | JSON boolean | `true` | reuse the detected wake segment for `capture` (T7) |
+| `dev_wav_path` | string | `""` | developer-only WAV source instead of a microphone; absolute or relative to the cwd |
+| `models_dir` | string | `""` | models root; absolute or relative to the cwd; empty means `<cwd>/models` |
+
+`models_dir` is this worker's addition to the supervisor's list of settings: the
+seam's launch environment carries no `HF_HOME`, so the host has to be able to say
+where the downloaded models live. `WAKE_MODELS_DIR` stays the developer fallback
+for this one key, because it is a path and not a value the host displays.
+
+Precedence: a **valid file** wins over the `WAKE_*` **environment**, which wins
+over the **safe defaults**. One unknown key at any level, a wrong type, a wrong
+`schemaVersion` or `modId`, a duplicate JSON key, a non-finite number or
+malformed JSON invalidates the **whole** file: the fallback applies and one
+`settings:` line on stderr says why (never stdout, and the worker never crashes
+on it). A missing file is normal and also logs one line.
+
+### Developer environment (fallback)
+
+The `WAKE_*` variables are a developer fallback, not a delivery path: the host
+launch environment is empty and the spec says no host behavior depends on them.
+They apply only when `settings.json` is absent or invalid:
 
 | variable | meaning |
 | --- | --- |
@@ -64,7 +114,20 @@ environment only; argv is never read for behavior:
 | `WAKE_DEVICE` | `auto` (default), `cpu`, or `cuda`. `auto` tries CUDA and falls back to CPU `int8`; an explicit device never falls back. |
 | `WAKE_PHRASE` | S6 wake phrase; defaults to `Makise`. It reaches both real engines, and each derives its hint prompt from it (`Vocabulario: Makise.`). The energy placeholder ignores it. |
 | `WAKE_DEV_WAV` | Developer-only audio: a 16 kHz mono 16-bit WAV replayed block by block through `WavFileSource`. Unset means there is no microphone backend yet, so a `lease_granted` is answered with `error{E_AUDIO_DEVICE}`. |
-| `WAKE_HANDOFF` | `on` (default) or `off`: answer `capture` from the VAD segment that produced the wake (one-breath «Makise, abre la ventana») instead of recording a second utterance. See [Wake-utterance handoff](#wake-utterance-handoff-t7). |
+| `WAKE_HANDOFF` | `on` (default) or `off`: answer `capture` from the VAD segment that produced the wake (one-breath «Makise, abre la ventana») instead of recording a second utterance. Note the file uses a JSON boolean, the variable `on`/`off`. See [Wake-utterance handoff](#wake-utterance-handoff-t7). |
+| `WAKE_MODELS_DIR` | models root; defaults to the `models` sibling of `HF_HOME` when that is set, else `<cwd>/models`. |
+
+### Empty environment
+
+The host launches the process with an **empty** environment (`env_clear()`: no
+`PATH`, no `HOME`), `argv` = the entry only, and cwd = the package data
+directory (spec Addendum A.3). Nothing the worker needs comes from a variable:
+the settings file is relative to the cwd, every configured path is absolute or
+cwd-relative, and the models root defaults to `<cwd>/models`. `HOME`, `PATH`,
+`HF_HOME`, `TMPDIR` and the `XDG_*` variables are never required. The tests
+spawn the interpreter with `env={}` (a `-I -c` bootstrap supplies the module
+path, so not even `PYTHONPATH` is used), drive the real frame codec, and check
+that the worker writes nothing to its cwd.
 
 The defaults follow the D-W2 measurement in [RESULTS.md](RESULTS.md) §6: through
 the VAD pipeline whisper-small kept every wake and produced no false positive in
@@ -75,14 +138,24 @@ the listening engine is otherwise unchanged.
 
 Exit codes: `0` clean shutdown (`quit`, end of file, or the host closed the pipe),
 `2` a fatal frame after `ready`, `3` no valid `hello` before the worker was ready,
-`4` the selected engine or model cannot start (a bad `WAKE_*` value, a missing or
-corrupt model, or an explicit `cuda` that cannot start). Exit 4 happens before
-`ready`: stderr carries one `engine configuration failed` line and stdout carries
-no protocol byte, because a worker that cannot listen must never claim the seam.
+`4` the selected engine or model cannot start (a bad `WAKE_*` value in the
+developer fallback, a missing or corrupt model, or an explicit `cuda` that cannot
+start). Exit 4 happens before `ready`: stderr carries one
+`engine configuration failed` line and stdout carries no protocol byte, because
+a worker that cannot listen must never claim the seam. An invalid
+`settings.json` is **not** an exit 4: it falls back and the model decides.
 Everything else goes to stderr as `logging` output; nothing is ever printed.
 
 v0 limitations, all deliberate:
 
+- There is no microphone backend yet. A `lease_granted` without `dev_wav_path`
+  answers `error{E_AUDIO_DEVICE}` immediately (fail closed, never a silent
+  lease). The seam flow, the capture endpointing and the transcription path are
+  complete; the microphone capture source and the device name the host sends are
+  a separate future task (the real-voice/microphone work P-A12 stays with the
+  owner).
+- Distribution is open: the developer package below bakes absolute interpreter
+  paths and is not relocatable (D-W3).
 - Transcription runs synchronously inside the single loop, so a slow ASR engine
 delays `ping` for the length of one inference. A later task threads it.
 - The `energy` engine (a loud-segment placeholder) is test-only; the process now
@@ -96,6 +169,37 @@ longer: CTranslate2 4.9.2 ships the sm_120 kernels but the driver still pays its
 one-time module/JIT load.
 - When the developer WAV runs out, the stream stays open but is no longer read;
 the worker keeps answering host messages and a `capture` is discarded.
+
+## Developer test package (host I6, developer-only)
+
+`src/wake_worker/package/` builds the package the mod host imports and launches
+(host increment I6). It is a **developer-only** package: not distributable.
+
+```sh
+cd wake_worker && source env.sh
+uv run python src/wake_worker/package/build_dev_package.py
+```
+
+It writes `<repo>/.build-cache/wake/package/utsuwa.wake/` and refuses any output
+root outside a `.build-cache` directory. The package holds exactly two files:
+
+| file | content |
+| --- | --- |
+| `manifest.json` | the frozen manifest v2 (`schemaVersion` 2, `kind: "process"`, id `utsuwa.wake`, `hostApi` 1.0.0, `entry` `run.sh`, one `linux` `platforms` row for this machine's arch with the SHA-256 of the entry file as `digest`, the three capabilities, and the seven settings shapes of the table above; `engine` offers only `whisper`/`kws`) |
+| `run.sh` | the entry: `#!/bin/sh` then `PYTHONPATH='<abs src>' exec '<abs python>' -m wake_worker` |
+
+`manifest.template.json` is the source manifest with an all-zero placeholder
+digest; the builder fills the host `arch` and the digest of the entry it writes,
+then re-reads the entry and re-hashes it before reporting success. The package
+directory is mode `0700`, the entry `0755`, and nothing inside is a symlink (the
+host rejects one, spec A.3).
+
+**Not relocatable, not distributable.** `run.sh` bakes the absolute interpreter
+and module paths of this machine, which is what makes it work with `env={}` and
+argv `[entry]` only. Shipping a Python runtime with the mod (a bundled
+interpreter, a zipapp or a compiled bundle) is still the open owner decision
+**D-W3**. The test suite builds the package into a temporary root and drives
+`run.sh` with an empty environment through the real frame codec.
 
 ## Wake engines
 
@@ -121,9 +225,11 @@ source env.sh
 PYTHONPATH=src uv run python -m wake_worker.fetch_models kws
 ```
 
-The seven pinned files land under `$HF_HOME/../models/kws` (default
-`.../.build-cache/wake/models/kws`). `WAKE_MODELS_DIR` replaces the models root for
-tests. A model that already verifies is left untouched; no existing file is ever
+The seven pinned files land under the resolved models root: `WAKE_MODELS_DIR` if
+set, else the `models` sibling of `HF_HOME` (with `env.sh`,
+`.../.build-cache/wake/models`), else `<cwd>/models`. The worker does not rely on
+the CLI's choice: it reads its own `models_dir` setting (absolute, or relative to
+its cwd). A model that already verifies is left untouched; no existing file is ever
 overwritten; every download is checked against the pin and the command reports
 what it did on stderr. Runtime code never touches the network.
 `models.verify()` fails closed and `models.ensure(spec)` returns the directory
@@ -379,8 +485,13 @@ reason when `piper`, the voice or `ffmpeg` is missing.
   wake_worker.fetch_models kws` downloader; the only network path.
 - `src/wake_worker/worker.py` — the seam state machine: handshake, leases, pause/
   resume, listen, capture, ping, quit, and the exit codes above.
+- `src/wake_worker/settings.py` — the host's `settings.json`: strict validation,
+  the environment fallback, the safe-default fallback and its one stderr line.
+- `src/wake_worker/package/` — the developer-only manifest v2
+  (`manifest.template.json`) and its builder `build_dev_package.py`.
 - `src/wake_worker/__main__.py` — the process entry point: claims stdout, configures
-  stderr logging, reads the environment, and exits with `Worker.run()`'s code.
+  stderr logging, loads `settings.json` (or the environment), and exits with
+  `Worker.run()`'s code.
 - `tests/` — behavior tests, written test-first; `tests/synth.py` generates the
   synthetic audio (silence, tone, noise, speech-like burst), `tests/speech.py`
   generates the Piper speech fixture for the real VAD/Whisper tests,
