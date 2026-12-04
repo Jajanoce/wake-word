@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 import synth
-from fake_host import JOIN_TIMEOUT, FakeHost, SourceRig
+from fake_host import JOIN_TIMEOUT, SESSION_TOKEN, FakeHost, SourceRig
 from wake_worker.detectors import EnergyDetector
 from wake_worker.listener import SimpleSegmentListener
 from wake_worker.sources import BLOCK_SAMPLES, SAMPLE_RATE, SourceError
@@ -157,15 +157,15 @@ def blocks(samples: np.ndarray) -> list[np.ndarray]:
 
 def test_handshake_answers_ready_then_paused(rig_factory):
     rig = rig_factory()
-    rig.host.hello(session_token="token-9", generation=7)
+    rig.host.hello(session_token=SESSION_TOKEN, generation=7)
 
     ready = rig.host.expect("ready")
     assert ready == {
         "type": "ready",
         "protocol": 1,
-        "mod_id": "utsuwa-mod-wake",
+        "mod_id": "utsuwa.wake",
         "generation": 7,
-        "session_token": "token-9",
+        "session_token": SESSION_TOKEN,
         "capabilities": ["audio.frames", "conversation.intent", "status.publish"],
     }
     assert rig.host.expect("status") == {"type": "status", "state": "paused"}
@@ -178,25 +178,31 @@ def test_handshake_answers_ready_then_paused(rig_factory):
 def _hello(host: FakeHost, **fields: object) -> None:
     host.send(
         "hello",
-        **{"protocol": 1, "session_token": "token", "generation": 0, **fields},
+        **{"protocol": 1, "session_token": SESSION_TOKEN, "generation": 0, **fields},
     )
 
 
 BAD_HANDSHAKES = [
-    pytest.param(lambda host: host.send("pause"), True, 2.0, id="not_a_hello"),
-    pytest.param(lambda host: _hello(host, protocol=2), True, 2.0, id="protocol_two"),
-    pytest.param(lambda host: _hello(host, session_token=""), True, 2.0, id="empty_token"),
-    pytest.param(lambda host: _hello(host, generation=-1), True, 2.0, id="negative_generation"),
-    pytest.param(lambda host: _hello(host, generation="0"), True, 2.0, id="string_generation"),
-    pytest.param(lambda host: host.send("nonsense"), True, 2.0, id="unknown_type"),
-    pytest.param(lambda host: None, True, 0.05, id="timeout"),
-    pytest.param(lambda host: host.close(), False, 2.0, id="eof"),
-    pytest.param(lambda host: host.write_raw(raw_frame(b"\xff\xfe")), True, 2.0, id="garbage"),
+    pytest.param(lambda host: host.send("pause"), 2.0, id="not_a_hello"),
+    pytest.param(lambda host: _hello(host, protocol=2), 2.0, id="protocol_two"),
+    pytest.param(lambda host: _hello(host, session_token=""), 2.0, id="empty_token"),
+    pytest.param(lambda host: _hello(host, session_token=SESSION_TOKEN[:31]), 2.0,
+                 id="short_token"),
+    pytest.param(lambda host: _hello(host, session_token=SESSION_TOKEN.upper()), 2.0,
+                 id="uppercase_token"),
+    pytest.param(lambda host: _hello(host, generation=-1), 2.0, id="negative_generation"),
+    pytest.param(lambda host: _hello(host, generation="0"), 2.0, id="string_generation"),
+    pytest.param(lambda host: host.send("nonsense"), 2.0, id="unknown_type"),
+    pytest.param(lambda host: None, 0.05, id="timeout"),
+    pytest.param(lambda host: host.close(), 2.0, id="eof"),
+    pytest.param(lambda host: host.write_raw(raw_frame(b"\xff\xfe")), 2.0, id="garbage"),
 ]
 
 
-@pytest.mark.parametrize("action, observable, hello_timeout", BAD_HANDSHAKES)
-def test_a_bad_handshake_is_fatal_before_ready(action, observable, hello_timeout):
+@pytest.mark.parametrize("action, hello_timeout", BAD_HANDSHAKES)
+def test_a_bad_handshake_is_fatal_before_ready(action, hello_timeout):
+    # PROCESS-MOD-SEAM-V0.md section 4: `ready` must be the first frame the mod
+    # sends, so a rejected handshake writes nothing at all to stdout.
     host = FakeHost()
     try:
         worker = Worker(
@@ -207,11 +213,9 @@ def test_a_bad_handshake_is_fatal_before_ready(action, observable, hello_timeout
         )
         run = host.run_worker(worker)
         action(host)
-        if observable:
-            assert host.expect("error") == {"type": "error", "code": "bad_hello"}
         host.expect_nothing(0.05)
         assert run.join() == 3
-        assert "ready" not in [message.get("type") for message in host.received]
+        assert host.received == [], "the worker wrote before `ready`"
     finally:
         host.close()
 
@@ -222,7 +226,7 @@ def test_a_bad_handshake_is_fatal_before_ready(action, observable, hello_timeout
 def test_the_source_is_not_opened_before_a_lease(rig_factory):
     rig = rig_factory()
     rig.handshake()
-    rig.host.ping("alive")
+    rig.host.ping(11)
     rig.host.expect("pong")
     rig.host.expect_nothing()
     assert rig.sources.calls == []
@@ -234,12 +238,12 @@ def test_the_source_is_not_opened_before_a_lease(rig_factory):
     assert rig.sources.last.close_count == 0
 
 
-def test_an_open_failure_reports_audio_open_failed_and_a_later_lease_works(rig_factory):
+def test_an_open_failure_reports_E_AUDIO_DEVICE_and_a_later_lease_works(rig_factory):
     rig = rig_factory(fail_opens=1)
     rig.handshake()
 
     rig.host.grant(1)
-    assert rig.host.expect("error")["code"] == "audio_open_failed"
+    assert rig.host.expect("error")["code"] == "E_AUDIO_DEVICE"
     rig.host.expect_nothing()
     assert rig.sources.last.is_open is False
     assert rig.sources.last.open_count == 0
@@ -256,7 +260,7 @@ def test_a_second_lease_while_one_is_held_is_a_conflict(rig_factory):
     rig.listen(1)
 
     rig.host.grant(2)
-    assert rig.host.expect("error")["code"] == "lease_conflict"
+    assert rig.host.expect("error")["code"] == "E_PROTOCOL"
     rig.host.expect_nothing()
     assert rig.sources.last.open_count == 1
 
@@ -347,8 +351,8 @@ def test_resume_without_a_lease_changes_nothing(rig_factory):
     rig.host.resume()
     rig.host.expect_nothing()
     assert rig.sources.calls == []
-    rig.host.ping("alive")
-    assert rig.host.expect("pong")["nonce"] == "alive"
+    rig.host.ping(11)
+    assert rig.host.expect("pong")["nonce"] == 11
 
 
 def test_resume_reopens_the_stream_after_a_lost_device(rig_factory):
@@ -357,7 +361,7 @@ def test_resume_reopens_the_stream_after_a_lost_device(rig_factory):
     rig.listen(2)
 
     rig.sources.last.fail(SourceError("device unplugged"))
-    assert rig.host.expect("error")["code"] == "audio_lost"
+    assert rig.host.expect("error")["code"] == "E_AUDIO_DEVICE"
     assert rig.host.expect("status")["state"] == "paused"
 
     rig.host.resume()
@@ -397,8 +401,8 @@ def test_a_stale_revoke_is_discarded(rig_factory):
     rig.host.expect_nothing()
     assert rig.sources.last.close_count == 0
 
-    rig.host.ping("still there")
-    assert rig.host.expect("pong")["nonce"] == "still there"
+    rig.host.ping(12)
+    assert rig.host.expect("pong")["nonce"] == 12
 
 
 def test_a_revoke_without_a_lease_is_discarded(rig_factory):
@@ -424,7 +428,7 @@ def _reach(rig: Rig, state: str) -> None:
 
 
 @pytest.mark.parametrize("state", ["paused", "listening", "capturing"])
-@pytest.mark.parametrize("nonce", ["señal", 17])
+@pytest.mark.parametrize("nonce", [17, 0, 2**64 - 1])
 def test_ping_is_answered_in_every_state(rig_factory, state, nonce):
     rig = rig_factory()
     _reach(rig, state)
@@ -434,24 +438,46 @@ def test_ping_is_answered_in_every_state(rig_factory, state, nonce):
     assert rig.run.alive is True
 
 
-def test_unknown_and_invalid_messages_are_discarded_after_ready(rig_factory, caplog):
+def test_unknown_types_and_a_foreign_generation_hello_are_discarded_after_ready(
+    rig_factory, caplog
+):
+    # PROCESS-MOD-SEAM-V0.md section 7: UnknownType and StaleGeneration are discards;
+    # the session survives them.
+    rig = rig_factory()
+    rig.handshake(generation=7)
+
+    with caplog.at_level(logging.WARNING, logger="wake_worker.worker"):
+        for _ in range(3):
+            rig.host.send("nonsense")
+        rig.host.hello(session_token=SESSION_TOKEN, generation=6)
+        rig.host.expect_nothing(0.25)
+
+    assert len(caplog.records) >= 4
+    assert all(record.levelno >= logging.WARNING for record in caplog.records)
+    assert rig.sources.calls == []
+    rig.host.ping(1)
+    assert rig.host.expect("pong")["nonce"] == 1
+
+
+def test_a_malformed_known_message_is_fatal_after_ready(rig_factory, caplog):
+    # PROCESS-MOD-SEAM-V0.md section 7: an extra, missing or mistyped field is a
+    # fatal E_PROTOCOL after ready, never a counted discard.
     rig = rig_factory()
     rig.handshake()
 
-    with caplog.at_level(logging.WARNING, logger="wake_worker.worker"):
-        rig.host.send("nonsense")
+    with caplog.at_level(logging.ERROR, logger="wake_worker.worker"):
         rig.host.send("ping", nonce=[])
-        rig.host.send("lease_granted", lease="1", device="", sample_rate=SAMPLE_RATE)
-        rig.host.send("lease_revoked", lease=1, reason="not-a-reason")
-        rig.host.send("status", state="listening")
-        rig.host.hello(session_token="again", generation=0)
-        rig.host.expect_nothing(0.25)
-
-    assert len(caplog.records) >= 5
-    assert all(record.levelno >= logging.WARNING for record in caplog.records)
+        assert rig.run.join(JOIN_TIMEOUT) == 2
     assert rig.sources.calls == []
-    rig.host.ping("alive")
-    assert rig.host.expect("pong")["nonce"] == "alive"
+
+
+def test_a_repeated_hello_for_the_current_generation_is_fatal(rig_factory):
+    # PROCESS-MOD-SEAM-V0.md section 4: the handshake happens exactly once.
+    rig = rig_factory()
+    rig.handshake(generation=3)
+
+    rig.host.hello(session_token=SESSION_TOKEN, generation=3)
+    assert rig.run.join(JOIN_TIMEOUT) == 2
 
 
 # --- detection ------------------------------------------------------------
@@ -482,8 +508,8 @@ def test_silence_and_room_noise_never_report_a_detection(rig_factory):
     )
     rig.host.expect_nothing(0.25)
 
-    rig.host.ping("alive")
-    assert rig.host.expect("pong")["nonce"] == "alive"
+    rig.host.ping(11)
+    assert rig.host.expect("pong")["nonce"] == 11
 
 
 def test_one_detection_per_utterance_until_the_cooldown(rig_factory):
@@ -563,8 +589,8 @@ def test_capture_without_a_lease_is_discarded(rig_factory):
     rig.host.capture()
     rig.host.expect_nothing()
     assert rig.sources.calls == []
-    rig.host.ping("alive")
-    assert rig.host.expect("pong")["nonce"] == "alive"
+    rig.host.ping(11)
+    assert rig.host.expect("pong")["nonce"] == 11
 
 
 def test_capture_while_paused_is_discarded(rig_factory):
@@ -581,7 +607,7 @@ def test_capture_while_paused_is_discarded(rig_factory):
     assert rig.sources.last.is_open is False
 
 
-def test_capture_without_a_transcriber_reports_engine_failed(rig_factory):
+def test_capture_without_a_transcriber_reports_E_MODEL(rig_factory):
     rig = rig_factory()
     rig.handshake()
     rig.listen(1)
@@ -590,7 +616,7 @@ def test_capture_without_a_transcriber_reports_engine_failed(rig_factory):
     assert rig.host.expect("status")["state"] == "capturing"
     rig.sources.last.feed_audio(synth.speech_like(0.3))
 
-    assert rig.host.expect("error")["code"] == "engine_failed"
+    assert rig.host.expect("error")["code"] == "E_MODEL"
     assert rig.host.expect("status")["state"] == "listening"
     assert rig.sources.last.is_open is True
 
@@ -637,8 +663,8 @@ def test_capture_is_discarded_once_the_stream_has_ended(rig_factory):
     rig.sources.last.stop()
     # Two round trips guarantee the worker has read past the end of the stream.
     for _ in range(2):
-        rig.host.ping("alive")
-        assert rig.host.expect("pong")["nonce"] == "alive"
+        rig.host.ping(11)
+        assert rig.host.expect("pong")["nonce"] == 11
 
     rig.host.capture()
     rig.host.expect_nothing(0.25)
@@ -701,13 +727,13 @@ def test_a_fatal_frame_after_ready_exits_with_code_two(rig_factory):
 # --- audio and engine failures -------------------------------------------
 
 
-def test_a_source_read_failure_reports_audio_lost_and_keeps_the_lease(rig_factory):
+def test_a_source_read_failure_reports_E_AUDIO_DEVICE_and_keeps_the_lease(rig_factory):
     rig = rig_factory()
     rig.handshake()
     rig.listen(2)
 
     rig.sources.last.fail(SourceError("device unplugged"))
-    assert rig.host.expect("error")["code"] == "audio_lost"
+    assert rig.host.expect("error")["code"] == "E_AUDIO_DEVICE"
     assert rig.host.expect("status")["state"] == "paused"
     assert rig.sources.last.is_open is False
     assert rig.sources.last.close_count == 1
@@ -717,12 +743,12 @@ def test_a_source_read_failure_reports_audio_lost_and_keeps_the_lease(rig_factor
     assert rig.host.expect("lease_released")["lease"] == 2
 
 
-def test_a_listener_failure_reports_engine_failed(rig_factory):
+def test_a_listener_failure_reports_E_MODEL(rig_factory):
     rig = rig_factory(listener_factory=BoomListener)
     rig.handshake()
     rig.listen(1)
 
-    assert rig.host.expect("error")["code"] == "engine_failed"
+    assert rig.host.expect("error")["code"] == "E_MODEL"
     assert rig.host.expect("status")["state"] == "paused"
     assert rig.sources.last.is_open is False
     assert rig.sources.last.close_count == 1

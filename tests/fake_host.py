@@ -30,6 +30,9 @@ from wake_worker.protocol import (
 from wake_worker.sources import BLOCK_SAMPLES, SourceError
 from wake_worker.transport import MemoryTransport, TransportClosed
 
+SESSION_TOKEN: Final = "0123456789abcdef0123456789abcdef"
+"""The seam token shape: 128 bits as 32 lowercase hex characters (spec section 4)."""
+
 EXPECT_TIMEOUT: Final = 2.0
 NOTHING_TIMEOUT: Final = 0.15
 JOIN_TIMEOUT: Final = 5.0
@@ -205,7 +208,7 @@ class FakeHost:
         """Push undecodable bytes at the worker: the fatal-frame probe."""
         self.transport.write_raw(data)
 
-    def hello(self, *, session_token: str = "session-token", generation: int = 0) -> None:
+    def hello(self, *, session_token: str = SESSION_TOKEN, generation: int = 0) -> None:
         self.transport.write_message(
             make_hello(session_token=session_token, generation=generation)
         )
@@ -232,7 +235,7 @@ class FakeHost:
     def quit(self) -> None:
         self.transport.write_message(make_quit())
 
-    def ping(self, nonce: str | int) -> None:
+    def ping(self, nonce: int) -> None:
         self.transport.write_message(make_ping(nonce=nonce))
 
     # --- receiving ---

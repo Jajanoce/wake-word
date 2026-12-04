@@ -6,11 +6,14 @@ is open, so `ping` is answered in every state and a revoke is never stuck behind
 a block. Every timing decision uses the injected `clock`, which keeps tests
 deterministic.
 
-Seam rules this module owns (S7): `hello` is answered with `ready` + `status
-paused`; the audio stream is opened only inside lease handling; a `wake_detected`
-is only ever sent with the current lease; `lease_released` follows a completed
-close; before `ready` an `error` is fatal (exit 3), after it unknown types and
-stale leases are discarded with one stderr log line.
+Seam rules this module owns (S7, PROCESS-MOD-SEAM-V0.md): `hello` is answered
+with `ready` + `status paused`, and `ready` is the first frame the worker ever
+sends (a rejected handshake writes nothing and exits 3); the audio stream is
+opened only inside lease handling; a `wake_detected` is only ever sent with the
+current lease; `lease_released` follows a completed close; after `ready` an
+unknown type, a hello for another generation and a stale-lease message are
+discarded, and the eighth consecutive discard is fatal; a malformed known
+message is fatal immediately (exit 2).
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ import numpy as np
 from .detectors.base import rms
 from .listener import Listener
 from .protocol import (
+    DISCARD_LIMIT,
     Capture,
     Hello,
     LeaseGranted,
@@ -84,7 +88,8 @@ threshold, so trailing quiet is trimmed without cutting the utterance.
 class WorkerConfig:
     """Settings the worker needs; the phrase comes from the mod's own settings."""
 
-    mod_id: str = "utsuwa-mod-wake"
+    mod_id: str = "utsuwa.wake"
+    """The manifest v2 `id` reported in `ready`; a valid v1 id (two or more labels)."""
     phrase: str = "Makise"
     """S6: configurable wake phrase. Carried for the engines; the energy engine
     placeholder ignores it, and a real engine gets it from the factory."""
@@ -136,9 +141,11 @@ class Worker:
 
         self._state = "paused"  # paused | listening | capturing
         self._paused_by_host = False  # pause asked for and not yet resumed
+        self._generation: int | None = None  # the launch generation of `hello`
+        self._consecutive_discards = 0  # unknown type / stale generation / stale lease
         self._lease: int | None = None
         self._device: str | None = None
-        self._highest_lease = 0  # newest accepted epoch; 0 means none yet
+        self._highest_lease: int | None = None  # newest accepted epoch; None means none yet
         self._source: FrameSource | None = None
         self._source_exhausted = False
         self._listener: Listener | None = None
@@ -169,10 +176,13 @@ class Worker:
     def _handshake(self) -> bool:
         hello = self._await_hello()
         if hello is None:
-            self._best_effort_error("bad_hello")
+            # Seam spec section 4: `ready` must be the first frame the mod sends,
+            # so a rejected handshake writes no byte at all; the host sees the EOF
+            # or the timeout and decides. The exit code is the worker's own report.
             with contextlib.suppress(TransportClosed):
                 self._transport.close()
             return False
+        self._generation = hello.generation
         self._listener = self._listener_factory()
         self._send(
             make_ready(
@@ -234,58 +244,64 @@ class Worker:
     # --- host messages ----------------------------------------------------
 
     def _handle(self, message: dict[str, Any]) -> int | None:
-        # `generation` only travels in `hello`, and a second hello is discarded, so
-        # after ready there is no generation-tagged host message left to check.
         try:
             parsed = parse_host_message(message)
         except MessageError as exc:
-            log.warning("discarding an invalid message: %s", exc)
-            return None
+            # Seam spec section 7: a known type with an extra, missing or mistyped
+            # field is fatal after `ready`, never a discard.
+            raise ProtocolError(f"malformed host message: {exc}") from exc
         if isinstance(parsed, UnknownMessage):
-            log.warning("discarding unknown message type %r", parsed.type)
+            self._discard(f"unknown message type {parsed.type!r}")
             return None
         if isinstance(parsed, Hello):
-            log.warning("discarding a second hello")
+            self._on_repeated_hello(parsed)
             return None
-        if isinstance(parsed, Ping):
-            self._send(make_pong(nonce=parsed.nonce))
-            return None
-        if isinstance(parsed, Quit):
-            self._close_source()
-            self._send(make_status(state="stopped"))
-            self._transport.close()
-            return EXIT_OK
         if isinstance(parsed, LeaseGranted):
             self._on_lease_granted(parsed)
             return None
         if isinstance(parsed, LeaseRevoked):
             self._on_lease_revoked(parsed)
             return None
-        if isinstance(parsed, Pause):
+        self._accept()
+        if isinstance(parsed, Ping):
+            self._send(make_pong(nonce=parsed.nonce))
+        elif isinstance(parsed, Quit):
+            self._close_source()
+            self._send(make_status(state="stopped"))
+            self._transport.close()
+            return EXIT_OK
+        elif isinstance(parsed, Pause):
             self._on_pause()
-            return None
-        if isinstance(parsed, Resume):
+        elif isinstance(parsed, Resume):
             self._on_resume()
-            return None
-        if isinstance(parsed, Capture):
+        elif isinstance(parsed, Capture):
             self._on_capture()
-            return None
-        log.warning("discarding unhandled message %r", parsed)
         return None
 
+    def _on_repeated_hello(self, message: Hello) -> None:
+        """The handshake happens exactly once per launch (seam spec section 4)."""
+        if message.generation != self._generation:
+            self._discard(f"a hello for generation {message.generation}")
+            return
+        raise ProtocolError("a second hello after ready")
+
     def _on_lease_granted(self, message: LeaseGranted) -> None:
-        if message.lease <= self._highest_lease:
-            log.warning(
-                "discarding stale lease_granted %d (highest accepted %d)",
-                message.lease,
-                self._highest_lease,
+        if self._highest_lease is not None and message.lease <= self._highest_lease:
+            self._discard(
+                f"stale lease_granted {message.lease} "
+                f"(highest accepted {self._highest_lease})"
             )
             return
+        self._accept()
         if self._lease is not None:
+            # Seam spec section 6: the broker grants only when it holds no other
+            # owner, so a second live epoch is a host-side protocol violation. The
+            # spec does not say what the mod does with it; the worker keeps the
+            # lease it holds and reports it with the closed code.
             log.warning(
                 "lease_granted %d while lease %d is held", message.lease, self._lease
             )
-            self._send(make_error(code="lease_conflict"))
+            self._send(make_error(code="E_PROTOCOL"))
             return
         if self._paused_by_host:
             # Seam v0: a host pause wins over a grant, so hold the epoch and open
@@ -303,12 +319,11 @@ class Worker:
 
     def _on_lease_revoked(self, message: LeaseRevoked) -> None:
         if is_stale_lease(message.lease, self._lease):
-            log.warning(
-                "discarding lease_revoked for lease %d (current %r)",
-                message.lease,
-                self._lease,
+            self._discard(
+                f"lease_revoked for lease {message.lease} (current {self._lease!r})"
             )
             return
+        self._accept()
         self._abort_capture()
         self._close_source()  # confirmed closed before the release goes out
         self._lease = None
@@ -360,18 +375,20 @@ class Worker:
         try:
             source = self._source_factory(device)
             source.open()
-        except Exception as exc:  # noqa: BLE001 - any open failure is audio_open_failed
+        except Exception as exc:  # noqa: BLE001 - any open failure is E_AUDIO_DEVICE
             log.warning("cannot open audio for lease %d: %s", lease, exc)
             if source is not None:
                 with contextlib.suppress(Exception):
                     source.close()
-            self._send(make_error(code="audio_open_failed"))
+            self._send(make_error(code="E_AUDIO_DEVICE"))
             return False
         self._source = source
         self._source_exhausted = False
         self._lease = lease
         self._device = device
-        self._highest_lease = max(self._highest_lease, lease)
+        self._highest_lease = (
+            lease if self._highest_lease is None else max(self._highest_lease, lease)
+        )
         self._reset_listener()
         return True
 
@@ -381,9 +398,9 @@ class Worker:
             return
         try:
             block = source.read()
-        except Exception as exc:  # noqa: BLE001 - a dead device is audio_lost
+        except Exception as exc:  # noqa: BLE001 - a dead device is E_AUDIO_DEVICE
             log.warning("the audio source failed: %s", exc)
-            self._fail_audio("audio_lost")
+            self._fail_audio("E_AUDIO_DEVICE")
             return
         if block is None:
             # A microphone never ends. The developer-only WAV source does: stay
@@ -404,9 +421,9 @@ class Worker:
             return
         try:
             detection = listener.feed(block, now=now)
-        except Exception as exc:  # noqa: BLE001 - a broken engine is engine_failed
+        except Exception as exc:  # noqa: BLE001 - a broken engine is E_MODEL
             log.warning("the wake engine failed: %s", exc)
-            self._fail_audio("engine_failed")
+            self._fail_audio("E_MODEL")
             return
         if detection is None or not self._detection_allowed(now):
             return
@@ -477,13 +494,13 @@ class Worker:
         transcriber = self._transcriber
         if transcriber is None:
             log.warning("a capture finished with no transcriber configured")
-            self._send(make_error(code="engine_failed"))
+            self._send(make_error(code="E_MODEL"))
             return None
         try:
             text, confidence = transcriber.transcribe(audio)
-        except Exception as exc:  # noqa: BLE001 - any ASR failure is engine_failed
+        except Exception as exc:  # noqa: BLE001 - any ASR failure is E_MODEL
             log.warning("the transcriber failed: %s", exc)
-            self._send(make_error(code="engine_failed"))
+            self._send(make_error(code="E_MODEL"))
             return None
         return str(text), _confidence(confidence)
 
@@ -513,9 +530,18 @@ class Worker:
     def _send(self, message: dict[str, Any]) -> None:
         self._transport.write_message(message)
 
-    def _best_effort_error(self, code: str) -> None:
-        with contextlib.suppress(TransportClosed, ProtocolError):
-            self._send(make_error(code=code))
+    def _accept(self) -> None:
+        """A handled message resets the consecutive-discard counter (spec section 7)."""
+        self._consecutive_discards = 0
+
+    def _discard(self, reason: str) -> None:
+        """Drop one message; the eighth consecutive discard ends the launch."""
+        self._consecutive_discards = min(self._consecutive_discards + 1, DISCARD_LIMIT)
+        log.warning(
+            "discarding %s (%d/%d consecutive)", reason, self._consecutive_discards, DISCARD_LIMIT
+        )
+        if self._consecutive_discards >= DISCARD_LIMIT:
+            raise ProtocolError(f"{DISCARD_LIMIT} consecutive discards: {reason}")
 
     def _abort_capture(self) -> None:
         if self._capture is None:

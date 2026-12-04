@@ -1,8 +1,13 @@
-"""Wire protocol for the Utsuwa wake-word worker (mod seam v0).
+"""Wire protocol for the Utsuwa wake-word worker (process-mod seam v0).
 
 stdout carries protocol bytes only: a 4-byte big-endian unsigned length followed
 by a UTF-8 JSON object whose payload is 1..65536 bytes. stderr carries logs. Any
 invalid byte is fatal because the host kills the worker when the stream breaks.
+
+The contract is `coordination/PROCESS-MOD-SEAM-V0.md`, frozen at
+`2a41b5b354b176803a0e608f075cac2132ea115c`; every constant, closed set and field
+bound below is a copy of it, and `tests/test_seam_vectors.py` checks them against
+the spec's own golden vectors so they cannot drift silently.
 
 The module is pure: no I/O, no environment reads, no mutable module state.
 """
@@ -10,6 +15,7 @@ The module is pure: no I/O, no environment reads, no mutable module state.
 from __future__ import annotations
 
 import json
+import math
 import struct
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -21,6 +27,21 @@ MIN_PAYLOAD_SIZE: Final = 1
 MAX_PAYLOAD_SIZE: Final = 65536
 SAMPLE_RATE: Final = 16000
 
+# Field bounds of the message catalogue (seam spec section 5).
+SAMPLE_RATE_MIN: Final = 8000
+SAMPLE_RATE_MAX: Final = 48000
+TOKEN_CHARS: Final = 32
+MAX_MOD_ID_BYTES: Final = 255
+MAX_DEVICE_BYTES: Final = 128
+MAX_ENGINE_BYTES: Final = 64
+MAX_TEXT_BYTES: Final = 8192
+U32_MAX: Final = 2**32 - 1
+U64_MAX: Final = 2**64 - 1
+
+# Consecutive discards that end the launch, and the revoke-acknowledgement deadline.
+DISCARD_LIMIT: Final = 8
+LEASE_RELEASE_DEADLINE_S: Final = 1.0
+
 # Closed set of capabilities a mod may advertise in `ready`; the host manifest is
 # the authority, so anything else is a protocol violation.
 CAPABILITIES: Final = frozenset({"audio.frames", "conversation.intent", "status.publish"})
@@ -29,16 +50,20 @@ LEASE_REVOKE_REASONS: Final = frozenset({"tts", "stt", "user", "shutdown"})
 # `status.state` values.
 STATUS_STATES: Final = frozenset({"listening", "capturing", "paused", "stopped"})
 
-# Closed set of error codes: a new code needs a seam change, not a free string.
+# Closed set of error codes, in the spec's order: a new code needs a seam change,
+# not a free string. `E_UNSUPPORTED` belongs to the platform stub, not to the wire.
 ERROR_CODES: Final = (
-    "bad_hello",          # hello missing, malformed, or a rejected session token
-    "bad_frame",          # the host sent a frame the worker could not parse
-    "lease_conflict",     # a lease was granted or used while another one was current
-    "audio_open_failed",  # the capture device could not be opened
-    "audio_lost",         # the device vanished or the stream died mid-utterance
-    "engine_failed",      # the wake or ASR engine failed to load or infer
-    "internal",           # unexpected worker failure; the worker cannot continue
+    "E_PROTOCOL",     # framing/protocol violation; a fatal one ends the launch
+    "E_CAPABILITY",   # a capability claim or use outside the negotiated set
+    "E_AUDIO_DEVICE", # the mod reports an audio-device problem
+    "E_MODEL",        # the mod reports a model or engine problem
+    "E_INTERNAL",     # the mod reports its own failure
 )
+ERROR_CODE_SET: Final = frozenset(ERROR_CODES)
+
+_HEX_DIGITS: Final = frozenset("0123456789abcdef")
+_ALNUM: Final = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
+_LABEL_CHARS: Final = _ALNUM | {"-"}
 
 
 class WakeProtocolError(Exception):
@@ -82,15 +107,72 @@ def _need_int(
     return value
 
 
+def _need_u64(msg: Mapping[str, Any], name: str) -> int:
+    """A seam `u64`: an integer in 0..2**64-1; a lease may start at zero."""
+    return _need_int(msg, name, minimum=0, maximum=U64_MAX)
+
+
+def _need_bounded_str(msg: Mapping[str, Any], name: str, limit: int) -> str:
+    """A string bounded by UTF-8 bytes, not characters (seam spec section 5)."""
+    value = _need_str(msg, name)
+    size = len(value.encode("utf-8"))
+    if size > limit:
+        raise MessageError(f"{name} must be at most {limit} UTF-8 bytes, got {size}")
+    return value
+
+
+def _need_token(msg: Mapping[str, Any], name: str = "session_token") -> str:
+    """128 random bits as 32 lowercase hex characters; never echo the value."""
+    value = _need_str(msg, name)
+    if len(value) != TOKEN_CHARS or any(ch not in _HEX_DIGITS for ch in value):
+        raise MessageError(f"{name} must be {TOKEN_CHARS} lowercase hex characters")
+    return value
+
+
+def _need_mod_id(msg: Mapping[str, Any], name: str = "mod_id") -> str:
+    value = _need_str(msg, name)
+    if not is_valid_mod_id(value):
+        raise MessageError(f"{name} must be a valid v1 mod id")
+    return value
+
+
+def _need_fields(msg: Mapping[str, Any], *names: str) -> None:
+    """`deny_unknown_fields`: every field is declared and none is extra."""
+    unexpected = sorted(set(msg) - {"type", *names})
+    if unexpected:
+        raise MessageError(f"{msg.get('type')!r} does not accept {unexpected}")
+    missing = [name for name in names if name not in msg]
+    if missing:
+        raise MessageError(f"{msg.get('type')!r} requires {missing}")
+
+
+def is_valid_mod_id(value: str) -> bool:
+    """The manifest v1 id rule: two or more non-empty dot-separated labels."""
+    if not value or "." not in value or len(value.encode("utf-8")) > MAX_MOD_ID_BYTES:
+        return False
+    for label in value.split("."):
+        if not label or label[0] not in _ALNUM or label[-1] not in _ALNUM:
+            return False
+        if any(ch not in _LABEL_CHARS for ch in label):
+            return False
+    return True
+
+
 def _need_number(
     msg: Mapping[str, Any], name: str, *, minimum: float, maximum: float
 ) -> float:
     value = msg.get(name)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise MessageError(f"{name} must be a number")
-    if not minimum <= value <= maximum:  # also rejects NaN
-        raise MessageError(f"{name} must be within {minimum}..{maximum}, got {value}")
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:  # a JSON integer too large for a f64
+        raise MessageError(f"{name} must be a finite f64 in {minimum}..{maximum}") from exc
+    if not math.isfinite(number) or not minimum <= number <= maximum:
+        raise MessageError(
+            f"{name} must be a finite f64 within {minimum}..{maximum}, got {number}"
+        )
+    return number
 
 
 def _need_choice(msg: Mapping[str, Any], name: str, allowed: frozenset[str]) -> str:
@@ -107,23 +189,24 @@ def _need_version(msg: Mapping[str, Any]) -> int:
     return value
 
 
-def _need_nonce(msg: Mapping[str, Any]) -> str | int:
-    value = msg.get("nonce")
-    if isinstance(value, bool) or not isinstance(value, (str, int)):
-        raise MessageError("nonce must be a string or an integer")
-    return value
+def _need_nonce(msg: Mapping[str, Any]) -> int:
+    return _need_u64(msg, "nonce")
 
 
 def _need_capabilities(msg: Mapping[str, Any]) -> tuple[str, ...]:
     value = msg.get("capabilities")
     if isinstance(value, str) or not isinstance(value, Sequence):
         raise MessageError("capabilities must be a list of strings")
+    if len(value) > len(CAPABILITIES):
+        raise MessageError(f"capabilities must hold at most {len(CAPABILITIES)} names")
     capabilities: list[str] = []
     for item in value:
         if not isinstance(item, str):
             raise MessageError("capabilities must be a list of strings")
         if item not in CAPABILITIES:
             raise MessageError(f"capability {item!r} is not one of {sorted(CAPABILITIES)}")
+        if item in capabilities:
+            raise MessageError(f"capability {item!r} is repeated")
         capabilities.append(item)
     return tuple(capabilities)
 
@@ -175,7 +258,7 @@ class Quit:
 
 @dataclass(frozen=True, slots=True)
 class Ping:
-    nonce: str | int
+    nonce: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,52 +275,55 @@ HostMessage: TypeAlias = (
 
 
 def _parse_hello(msg: Mapping[str, Any]) -> Hello:
+    _need_fields(msg, "protocol", "session_token", "generation")
     return Hello(
         protocol=_need_version(msg),
-        session_token=_need_str(msg, "session_token", allow_empty=False),
-        generation=_need_int(msg, "generation", minimum=0),
+        session_token=_need_token(msg),
+        generation=_need_u64(msg, "generation"),
     )
 
 
 def _parse_lease_granted(msg: Mapping[str, Any]) -> LeaseGranted:
+    _need_fields(msg, "lease", "device", "sample_rate")
     return LeaseGranted(
-        lease=_need_int(msg, "lease", minimum=1),
-        device=_need_str(msg, "device"),
-        sample_rate=_expect_sample_rate(msg),
+        lease=_need_u64(msg, "lease"),
+        device=_need_bounded_str(msg, "device", MAX_DEVICE_BYTES),
+        sample_rate=_need_int(
+            msg, "sample_rate", minimum=SAMPLE_RATE_MIN, maximum=SAMPLE_RATE_MAX
+        ),
     )
 
 
-def _expect_sample_rate(msg: Mapping[str, Any]) -> int:
-    value = _need_int(msg, "sample_rate")
-    if value != SAMPLE_RATE:
-        raise MessageError(f"sample_rate must be {SAMPLE_RATE}, got {value}")
-    return value
-
-
 def _parse_lease_revoked(msg: Mapping[str, Any]) -> LeaseRevoked:
+    _need_fields(msg, "lease", "reason")
     return LeaseRevoked(
-        lease=_need_int(msg, "lease", minimum=1),
+        lease=_need_u64(msg, "lease"),
         reason=_need_choice(msg, "reason", LEASE_REVOKE_REASONS),
     )
 
 
 def _parse_capture(msg: Mapping[str, Any]) -> Capture:
+    _need_fields(msg)
     return Capture()
 
 
 def _parse_pause(msg: Mapping[str, Any]) -> Pause:
+    _need_fields(msg)
     return Pause()
 
 
 def _parse_resume(msg: Mapping[str, Any]) -> Resume:
+    _need_fields(msg)
     return Resume()
 
 
 def _parse_quit(msg: Mapping[str, Any]) -> Quit:
+    _need_fields(msg)
     return Quit()
 
 
 def _parse_ping(msg: Mapping[str, Any]) -> Ping:
+    _need_fields(msg, "nonce")
     return Ping(nonce=_need_nonce(msg))
 
 
@@ -262,7 +348,7 @@ class LeaseReleased:
 
 @dataclass(frozen=True, slots=True)
 class Pong:
-    nonce: str | int
+    nonce: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,54 +401,63 @@ ModMessage: TypeAlias = (
 
 
 def _parse_ready(msg: Mapping[str, Any]) -> Ready:
+    _need_fields(msg, "protocol", "mod_id", "generation", "session_token", "capabilities")
     return Ready(
         protocol=_need_version(msg),
-        mod_id=_need_str(msg, "mod_id"),
-        generation=_need_int(msg, "generation", minimum=0),
-        session_token=_need_str(msg, "session_token", allow_empty=False),
+        mod_id=_need_mod_id(msg),
+        generation=_need_u64(msg, "generation"),
+        session_token=_need_token(msg),
         capabilities=_need_capabilities(msg),
     )
 
 
 def _parse_lease_released(msg: Mapping[str, Any]) -> LeaseReleased:
-    return LeaseReleased(lease=_need_int(msg, "lease", minimum=1))
+    _need_fields(msg, "lease")
+    return LeaseReleased(lease=_need_u64(msg, "lease"))
 
 
 def _parse_pong(msg: Mapping[str, Any]) -> Pong:
+    _need_fields(msg, "nonce")
     return Pong(nonce=_need_nonce(msg))
 
 
 def _parse_status(msg: Mapping[str, Any]) -> Status:
+    _need_fields(msg, "state")
     return Status(state=_need_choice(msg, "state", STATUS_STATES))
 
 
 def _parse_wake_detected(msg: Mapping[str, Any]) -> WakeDetected:
+    _need_fields(msg, "lease", "engine", "score", "ts_ms")
     return WakeDetected(
-        lease=_need_int(msg, "lease", minimum=1),
-        engine=_need_str(msg, "engine"),
+        lease=_need_u64(msg, "lease"),
+        engine=_need_bounded_str(msg, "engine", MAX_ENGINE_BYTES),
         score=_need_number(msg, "score", minimum=0.0, maximum=1.0),
-        ts_ms=_need_int(msg, "ts_ms", minimum=0),
+        ts_ms=_need_u64(msg, "ts_ms"),
     )
 
 
 def _parse_propose_transcript(msg: Mapping[str, Any]) -> ProposeTranscript:
+    _need_fields(msg, "lease", "text", "confidence")
     return ProposeTranscript(
-        lease=_need_int(msg, "lease", minimum=1),
-        text=_need_str(msg, "text"),
+        lease=_need_u64(msg, "lease"),
+        text=_need_bounded_str(msg, "text", MAX_TEXT_BYTES),
         confidence=_need_number(msg, "confidence", minimum=0.0, maximum=1.0),
     )
 
 
 def _parse_request_turn(msg: Mapping[str, Any]) -> RequestTurn:
-    return RequestTurn(lease=_need_int(msg, "lease", minimum=1))
+    _need_fields(msg, "lease")
+    return RequestTurn(lease=_need_u64(msg, "lease"))
 
 
 def _parse_cancel_own_request(msg: Mapping[str, Any]) -> CancelOwnRequest:
-    return CancelOwnRequest(lease=_need_int(msg, "lease", minimum=1))
+    _need_fields(msg, "lease")
+    return CancelOwnRequest(lease=_need_u64(msg, "lease"))
 
 
 def _parse_error(msg: Mapping[str, Any]) -> Error:
-    return Error(code=_need_choice(msg, "code", frozenset(ERROR_CODES)))
+    _need_fields(msg, "code")
+    return Error(code=_need_choice(msg, "code", ERROR_CODE_SET))
 
 
 _HOST_PARSERS: Final[dict[str, Callable[[Mapping[str, Any]], Any]]] = {
@@ -388,6 +483,12 @@ _MOD_PARSERS: Final[dict[str, Callable[[Mapping[str, Any]], Any]]] = {
     "error": _parse_error,
 }
 
+# The eight host -> mod and nine mod -> host types of seam v0, per direction. A
+# well-formed type outside its own direction is an UnknownType discard, never a
+# malformed message.
+HOST_MESSAGE_TYPES: Final = frozenset(_HOST_PARSERS)
+MOD_MESSAGE_TYPES: Final = frozenset(_MOD_PARSERS)
+
 
 def _dispatch(
     message: Mapping[str, Any],
@@ -409,8 +510,8 @@ def parse_host_message(message: Mapping[str, Any]) -> HostMessage:
     """Validate one decoded host payload.
 
     An unknown `type` returns `UnknownMessage` (the worker discards it after
-    ready); a known type with invalid fields raises the non-fatal `MessageError`.
-    Extra unknown fields are ignored.
+    ready); a known type with a missing, extra or mistyped field raises the
+    non-fatal `MessageError`, which the worker turns into a fatal `E_PROTOCOL`.
     """
     return _dispatch(message, _HOST_PARSERS, "host")
 
@@ -467,7 +568,7 @@ def make_quit() -> dict[str, Any]:
     return _emit("quit", parse_host_message)
 
 
-def make_ping(*, nonce: str | int) -> dict[str, Any]:
+def make_ping(*, nonce: int) -> dict[str, Any]:
     return _emit("ping", parse_host_message, nonce=nonce)
 
 
@@ -489,7 +590,7 @@ def make_lease_released(*, lease: int) -> dict[str, Any]:
     return _emit("lease_released", parse_mod_message, lease=lease)
 
 
-def make_pong(*, nonce: str | int) -> dict[str, Any]:
+def make_pong(*, nonce: int) -> dict[str, Any]:
     return _emit("pong", parse_mod_message, nonce=nonce)
 
 
@@ -577,13 +678,31 @@ def _reject_non_json_constant(token: str) -> Any:
     raise ProtocolError(f"frame payload contains the non-JSON constant {token}")
 
 
+class _DuplicateKey(ValueError):
+    """A JSON object repeated a key; the host decoder rejects duplicates."""
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """`object_pairs_hook` that rejects a repeated key at any nesting level."""
+    message: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in message:
+            raise _DuplicateKey(f"duplicate JSON key {key!r}")
+        message[key] = value
+    return message
+
+
 def _decode_payload(payload: bytes) -> dict[str, Any]:
     try:
         text = payload.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ProtocolError(f"frame payload is not valid UTF-8: {exc}") from exc
     try:
-        message = json.loads(text, parse_constant=_reject_non_json_constant)
+        message = json.loads(
+            text,
+            parse_constant=_reject_non_json_constant,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
     except RecursionError as exc:
         # Depth, not size, is what fails here: a payload well under the byte cap
         # can still nest past the interpreter stack and must poison the decoder.
@@ -608,6 +727,11 @@ class FrameDecoder:
     def __init__(self) -> None:
         self._buffer = bytearray()
         self._dead = False
+
+    @property
+    def has_partial_frame(self) -> bool:
+        """True when the buffer holds an incomplete frame (a truncated frame at EOF)."""
+        return bool(self._buffer)
 
     def feed(self, data: bytes) -> list[dict[str, Any]]:
         if self._dead:

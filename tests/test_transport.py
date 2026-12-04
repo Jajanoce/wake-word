@@ -34,6 +34,8 @@ from wake_worker.transport import (
 
 SRC_DIR = Path(wake_worker.__file__).resolve().parents[1]
 TIMEOUT = 10.0
+TOKEN = "0123456789abcdef0123456789abcdef"
+"""The seam token shape: 128 bits as 32 lowercase hex characters."""
 
 
 def raw_frame(payload: bytes) -> bytes:
@@ -114,13 +116,13 @@ def test_memory_pair_round_trips_messages_in_both_directions():
     host, worker = MemoryTransport.pair()
     try:
         worker.write_message(p.make_status(state="listening"))
-        worker.write_message(p.make_ping(nonce="ñandú"))
+        worker.write_message(p.make_ping(nonce=7))
         assert host.read_message(timeout=TIMEOUT) == p.make_status(state="listening")
-        assert host.read_message(timeout=TIMEOUT) == p.make_ping(nonce="ñandú")
+        assert host.read_message(timeout=TIMEOUT) == p.make_ping(nonce=7)
 
-        host.write_message(p.make_hello(session_token="tok", generation=3))
+        host.write_message(p.make_hello(session_token=TOKEN, generation=3))
         assert worker.read_message(timeout=TIMEOUT) == p.make_hello(
-            session_token="tok", generation=3
+            session_token=TOKEN, generation=3
         )
     finally:
         host.close()
@@ -223,7 +225,7 @@ def test_stdio_read_raises_transport_closed_on_eof(pipes):
 
 
 def test_stdio_frame_split_across_tiny_chunks_is_reassembled(pipes):
-    data = p.encode_frame(p.make_ping(nonce="chunked"))
+    data = p.encode_frame(p.make_ping(nonce=123456))
 
     def dribble() -> None:
         for index in range(len(data)):
@@ -233,7 +235,7 @@ def test_stdio_frame_split_across_tiny_chunks_is_reassembled(pipes):
     thread.start()
     try:
         assert pipes.transport.read_message(timeout=TIMEOUT) == p.make_ping(
-            nonce="chunked"
+            nonce=123456
         )
     finally:
         thread.join(TIMEOUT)

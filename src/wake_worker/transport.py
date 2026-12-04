@@ -22,7 +22,7 @@ import time
 from collections import deque
 from typing import Any, Final, Protocol, runtime_checkable
 
-from .protocol import FrameDecoder, WakeProtocolError, encode_frame
+from .protocol import FrameDecoder, ProtocolError, WakeProtocolError, encode_frame
 
 READ_CHUNK: Final = 4096
 """Bytes per `os.read`; frames larger than this are reassembled in the decoder."""
@@ -95,7 +95,10 @@ class MemoryTransport:
                 return None
             if chunk is _CLOSE:
                 # Messages queued before the close stay deliverable; the close is
-                # reported once they run out.
+                # reported once they run out. A partial frame at the close is a
+                # truncation (seam spec section 3), not a clean EOF.
+                if self._decoder.has_partial_frame:
+                    raise ProtocolError("the peer closed inside a frame")
                 self._peer_gone = True
                 continue
             self._pending.extend(self._decoder.feed(chunk))
@@ -162,9 +165,12 @@ class StdioTransport:
                 return None
             chunk = os.read(self._stdin_fd, READ_CHUNK)
             if not chunk:
-                # EOF. A frame cut short by EOF lands here too: the peer is gone,
-                # so no later byte can ever complete that frame.
+                # Seam spec section 3: EOF is clean only at a frame boundary. A
+                # short header or payload is a fatal truncation, because the peer
+                # is gone and no later byte can complete that frame.
                 self._eof = True
+                if self._decoder.has_partial_frame:
+                    raise ProtocolError("stdin reached end of file inside a frame")
                 raise TransportClosed("stdin reached end of file")
             self._pending.extend(self._decoder.feed(chunk))
         return self._pending.popleft()

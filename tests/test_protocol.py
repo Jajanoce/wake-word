@@ -14,6 +14,7 @@ import pytest
 from wake_worker import protocol as p
 
 QUIT_PAYLOAD = b'{"type":"quit"}'
+TOKEN = "0123456789abcdef0123456789abcdef"
 
 
 def frame(payload: bytes) -> bytes:
@@ -176,12 +177,15 @@ def test_deeply_nested_payload_under_the_size_cap_is_fatal_not_a_crash():
 # --- message model: host side --------------------------------------------
 
 
-def test_parse_hello_returns_typed_message_and_ignores_extra_fields():
-    message = {"type": "hello", "protocol": 1, "session_token": "tok",
-               "generation": 0, "unknown_extra": {"nested": [1]}}
+def test_parse_hello_returns_typed_message_and_rejects_extra_fields():
+    # PROCESS-MOD-SEAM-V0.md section 7: an extra field makes a known type malformed.
+    message = {"type": "hello", "protocol": 1, "session_token": TOKEN,
+               "generation": 0}
     parsed = p.parse_host_message(message)
     assert isinstance(parsed, p.Hello)
-    assert parsed == p.Hello(protocol=1, session_token="tok", generation=0)
+    assert parsed == p.Hello(protocol=1, session_token=TOKEN, generation=0)
+    with pytest.raises(p.MessageError):
+        p.parse_host_message({**message, "unknown_extra": {"nested": [1]}})
 
 
 def test_parse_lease_granted_returns_typed_message():
@@ -198,9 +202,11 @@ def test_control_messages_are_typed(type_, cls):
     assert isinstance(p.parse_host_message({"type": type_}), cls)
 
 
-def test_ping_nonce_accepts_str_and_int():
-    assert p.parse_host_message({"type": "ping", "nonce": "abc"}) == p.Ping(nonce="abc")
+def test_ping_nonce_is_a_u64_integer_only():
+    # PROCESS-MOD-SEAM-V0.md section 5.1: ping{nonce} is a u64, never a string.
     assert p.parse_host_message({"type": "ping", "nonce": 7}) == p.Ping(nonce=7)
+    with pytest.raises(p.MessageError):
+        p.parse_host_message({"type": "ping", "nonce": "abc"})
 
 
 INVALID_HOST_MESSAGES = [
@@ -210,9 +216,9 @@ INVALID_HOST_MESSAGES = [
     {"type": "hello", "protocol": 1, "session_token": "t", "generation": True},
     {"type": "hello", "protocol": 1, "session_token": 7, "generation": 0},
     {"type": "hello", "protocol": 1, "generation": 0},
-    {"type": "lease_granted", "lease": 0, "device": "d", "sample_rate": 16000},
+    {"type": "lease_granted", "lease": -1, "device": "d", "sample_rate": 16000},
     {"type": "lease_granted", "lease": True, "device": "d", "sample_rate": 16000},
-    {"type": "lease_granted", "lease": 1, "device": "d", "sample_rate": 48000},
+    {"type": "lease_granted", "lease": 1, "device": "d", "sample_rate": 48001},
     {"type": "lease_granted", "lease": 1, "sample_rate": 16000},
     {"type": "lease_revoked", "lease": 1, "reason": "capture"},
     {"type": "lease_revoked", "lease": 1},
@@ -245,33 +251,33 @@ def test_non_object_input_raises_message_error():
 
 
 def test_make_ready_validates_and_round_trips():
-    ready = p.make_ready(mod_id="wake", generation=0, session_token="tok",
+    ready = p.make_ready(mod_id="fixture.worker", generation=0, session_token=TOKEN,
                          capabilities=["status.publish"])
-    assert ready == {"type": "ready", "protocol": 1, "mod_id": "wake",
-                     "generation": 0, "session_token": "tok",
+    assert ready == {"type": "ready", "protocol": 1, "mod_id": "fixture.worker",
+                     "generation": 0, "session_token": TOKEN,
                      "capabilities": ["status.publish"]}
     assert p.parse_mod_message(ready) == p.Ready(
-        protocol=1, mod_id="wake", generation=0, session_token="tok",
+        protocol=1, mod_id="fixture.worker", generation=0, session_token=TOKEN,
         capabilities=("status.publish",),
     )
 
 
 def test_make_ready_rejects_capability_outside_the_closed_set():
     with pytest.raises(p.MessageError):
-        p.make_ready(mod_id="wake", generation=0, session_token="tok",
+        p.make_ready(mod_id="fixture.worker", generation=0, session_token=TOKEN,
                      capabilities=["audio.frames", "network.http"])
     with pytest.raises(p.MessageError):
-        p.make_ready(mod_id="wake", generation=0, session_token="tok",
+        p.make_ready(mod_id="fixture.worker", generation=0, session_token=TOKEN,
                      capabilities=[""])
     with pytest.raises(p.MessageError):
-        p.parse_mod_message({"type": "ready", "protocol": 1, "mod_id": "wake",
-                             "generation": 0, "session_token": "tok",
+        p.parse_mod_message({"type": "ready", "protocol": 1, "mod_id": "fixture.worker",
+                             "generation": 0, "session_token": TOKEN,
                              "capabilities": ["network.http"]})
 
 
 def test_host_builders_validate_and_round_trip_through_frames():
     built = [
-        p.make_hello(session_token="tok", generation=0),
+        p.make_hello(session_token=TOKEN, generation=0),
         p.make_lease_granted(lease=1, device="hw:0"),
         p.make_lease_revoked(lease=1, reason="tts"),
         p.make_capture(), p.make_pause(), p.make_resume(), p.make_quit(),
@@ -281,9 +287,9 @@ def test_host_builders_validate_and_round_trip_through_frames():
         p.parse_host_message(message)
         assert p.FrameDecoder().feed(p.encode_frame(message)) == [message]
     with pytest.raises(p.MessageError):
-        p.make_lease_granted(lease=0, device="hw:0")
+        p.make_lease_granted(lease=-1, device="hw:0")
     with pytest.raises(p.MessageError):
-        p.make_lease_granted(lease=1, device="hw:0", sample_rate=48000)
+        p.make_lease_granted(lease=1, device="hw:0", sample_rate=48001)
     with pytest.raises(p.MessageError):
         p.make_lease_revoked(lease=1, reason="capture")
 
@@ -307,12 +313,12 @@ INVALID_MOD_MESSAGES = [
     {"type": "wake_detected", "lease": 1, "engine": "energy", "score": -0.1, "ts_ms": 0},
     {"type": "wake_detected", "lease": 1, "engine": "energy", "score": "0.5", "ts_ms": 0},
     {"type": "wake_detected", "lease": 1, "engine": "energy", "score": 0.5, "ts_ms": -1},
-    {"type": "wake_detected", "lease": 0, "engine": "energy", "score": 0.5, "ts_ms": 0},
+    {"type": "wake_detected", "lease": -1, "engine": "energy", "score": 0.5, "ts_ms": 0},
     {"type": "wake_detected", "lease": 1, "engine": "energy", "score": True, "ts_ms": 0},
     {"type": "propose_transcript", "lease": 1, "text": "hola", "confidence": 2.0},
     {"type": "propose_transcript", "lease": 1, "text": "hola"},
     {"type": "request_turn", "lease": True},
-    {"type": "lease_released", "lease": 0},
+    {"type": "lease_released", "lease": -1},
 ]
 
 
@@ -338,16 +344,16 @@ def test_builders_round_trip_through_frames():
 
 def test_all_mod_builders_produce_closed_message_types():
     built = [
-        p.make_ready(mod_id="wake", generation=1, session_token="tok",
+        p.make_ready(mod_id="fixture.worker", generation=1, session_token=TOKEN,
                      capabilities=["audio.frames", "status.publish"]),
         p.make_lease_released(lease=4),
-        p.make_pong(nonce="n1"),
+        p.make_pong(nonce=1),
         p.make_status(state="paused"),
         p.make_wake_detected(lease=4, engine="kws", score=0.9, ts_ms=10),
         p.make_propose_transcript(lease=4, text="hola", confidence=0.5),
         p.make_request_turn(lease=4),
         p.make_cancel_own_request(lease=4),
-        p.make_error(code="internal"),
+        p.make_error(code="E_INTERNAL"),
     ]
     for message in built:
         p.parse_mod_message(message)

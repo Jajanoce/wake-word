@@ -29,6 +29,10 @@ from wake_worker.sources import SourceError
 
 SRC_DIR: Final = Path(wake_worker.__file__).resolve().parents[1]
 TIMEOUT: Final = 15.0
+TOKEN: Final = "0123456789abcdef0123456789abcdef"
+"""The seam token shape: 128 bits as 32 lowercase hex characters."""
+MOD_ID: Final = "utsuwa.wake"
+"""The manifest v2 id the worker reports in `ready`."""
 
 
 class ChildHost:
@@ -118,13 +122,13 @@ def test_python_m_wake_worker_speaks_the_seam_over_real_pipes(tmp_path):
     stderr = b""
     try:
         host = ChildHost(process)
-        host.send(p.make_hello(session_token="e2e-token", generation=11))
+        host.send(p.make_hello(session_token=TOKEN, generation=11))
         assert host.read() == {
             "type": "ready",
             "protocol": p.PROTOCOL_VERSION,
-            "mod_id": "utsuwa-mod-wake",
+            "mod_id": MOD_ID,
             "generation": 11,
-            "session_token": "e2e-token",
+            "session_token": TOKEN,
             "capabilities": ["audio.frames", "conversation.intent", "status.publish"],
         }
         assert host.read() == p.make_status(state="paused")
@@ -140,8 +144,8 @@ def test_python_m_wake_worker_speaks_the_seam_over_real_pipes(tmp_path):
         assert isinstance(wake["ts_ms"], int) and not isinstance(wake["ts_ms"], bool)
         assert wake["ts_ms"] >= 0
 
-        host.send(p.make_ping(nonce="e2e"))
-        assert host.read() == p.make_pong(nonce="e2e")
+        host.send(p.make_ping(nonce=4))
+        assert host.read() == p.make_pong(nonce=4)
 
         host.send(p.make_lease_revoked(lease=1, reason="user"))
         assert host.read() == p.make_lease_released(lease=1)
@@ -268,10 +272,10 @@ def test_kws_wake_then_capture_transcribes_with_whisper(tmp_path):
     )
     try:
         host = ChildHost(process)
-        host.send(p.make_hello(session_token="kws-capture", generation=5))
+        host.send(p.make_hello(session_token=TOKEN, generation=5))
         ready = host.read()
         assert ready["type"] == "ready"
-        assert ready["mod_id"] == "utsuwa-mod-wake"
+        assert ready["mod_id"] == MOD_ID
         assert host.read() == p.make_status(state="paused")
 
         host.send(p.make_lease_granted(lease=1, device="default"))
