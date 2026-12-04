@@ -23,6 +23,35 @@ pytest's `--basetemp` at `$TMPDIR/pytest`, so test scratch never lands in `/tmp`
 `uv.lock` is committed and `.venv/` is not. The project is not built as a wheel yet
 (`[tool.uv] package = false`), so pytest adds `src/` to `sys.path`.
 
+## Seam conformance
+
+The wire is the frozen process-mod seam v0,
+[`coordination/PROCESS-MOD-SEAM-V0.md`](../coordination/PROCESS-MOD-SEAM-V0.md) at
+`2a41b5b354b176803a0e608f075cac2132ea115c` (host `feat/mod-host-process`).
+`tests/seam_vectors.py` copies the spec's constants, closed sets and Appendix A
+vectors, and `tests/test_seam_vectors.py` pins the implementation to them, so no
+constant or field can drift silently.
+
+| Spec area | State |
+|---|---|
+| §3 framing: `u32` big-endian length + one JSON object, 1–65,536 B, no newline; empty/oversize/truncated/invalid UTF-8/malformed JSON/duplicate keys fatal; EOF clean only at a frame boundary | conforms |
+| §4 handshake: `hello{protocol:1,session_token,generation}` → `ready` as the **first** frame, one-shot, token echoed verbatim and never logged, `capabilities` closed/distinct/≤3, `mod_id` a valid v1 id | conforms |
+| §5 catalogue: 8 host → mod and 9 mod → host types, `deny_unknown_fields`, fieldless `capture`/`pause`/`resume`/`quit`, UTF-8 byte bounds, `u64` counters, `sample_rate` 8,000–48,000, finite `score`/`confidence` | conforms |
+| §5.3 closed error codes `E_PROTOCOL`, `E_CAPABILITY`, `E_AUDIO_DEVICE`, `E_MODEL`, `E_INTERNAL` | conforms |
+| §6 lease: grant opens the stream, revoke closes it **before** `lease_released` (1 s deadline), the epoch is carried on every audio-derived message | conforms |
+| §7 drop policy: after `ready` an unknown type, a foreign-generation `hello` and a stale lease are discarded, the 8th consecutive discard is fatal; a malformed known message is fatal at once; before `ready` nothing is written but `ready` | conforms |
+| §8 shutdown: `quit` → `status{stopped}` → exit 0 | conforms; grace and the signals are host-side |
+| §9 stderr: logs only; `WAKE_*` output is a Wake Word convention, not a seam requirement | conforms |
+| §10 host-side parameters (handshake timeout, `ping` cadence, grace, capture timeout) | not fixed by the spec; the worker owns `hello_timeout_s` and answers `ping` at once |
+| §11 manifest v2 | the worker reports `mod_id` `utsuwa.wake` and must match the manifest `id`; the manifest itself is T7/T8 |
+| §12 and Appendix A: the 17 golden vectors | reproduced byte for byte, including the `ready`/`pong`/`lease_released` frames the worker emits |
+
+Worker failure → wire code: audio open/read failure → `E_AUDIO_DEVICE`; wake
+engine or ASR failure (and a capture with no transcriber) → `E_MODEL`; a second
+`lease_granted` while one is held → `E_PROTOCOL`; a fatal frame or a malformed
+message is not reported at all because the worker stops (exit 2). The spec leaves
+those mod-side choices open (§14).
+
 ## Running the worker
 
 `python -m wake_worker` speaks the seam on stdout. Settings come from the
@@ -34,7 +63,7 @@ environment only; argv is never read for behavior:
 | `WAKE_WHISPER_MODEL` | `base` (default) or `small`: which pinned CTranslate2 Whisper model the Whisper engine and every capture transcriber use. |
 | `WAKE_DEVICE` | `auto` (default), `cpu`, or `cuda`. `auto` tries CUDA and falls back to CPU `int8`; an explicit device never falls back. |
 | `WAKE_PHRASE` | S6 wake phrase; defaults to `Makise`. It reaches both real engines, and each derives its hint prompt from it (`Vocabulario: Makise.`). The energy placeholder ignores it. |
-| `WAKE_DEV_WAV` | Developer-only audio: a 16 kHz mono 16-bit WAV replayed block by block through `WavFileSource`. Unset means there is no microphone backend yet, so a `lease_granted` is answered with `error{audio_open_failed}`. |
+| `WAKE_DEV_WAV` | Developer-only audio: a 16 kHz mono 16-bit WAV replayed block by block through `WavFileSource`. Unset means there is no microphone backend yet, so a `lease_granted` is answered with `error{E_AUDIO_DEVICE}`. |
 
 Exit codes: `0` clean shutdown (`quit`, end of file, or the host closed the pipe),
 `2` a fatal frame after `ready`, `3` no valid `hello` before the worker was ready,
@@ -50,7 +79,7 @@ v0 limitations, all deliberate:
 delays `ping` for the length of one inference. A later task threads it.
 - The `energy` engine (a loud-segment placeholder) is test-only; the process now
 tests the selected model and loads the real engine at launch. A capture with the
-`energy` engine has no transcriber, so it answers `error{engine_failed}` exactly as
+`energy` engine has no transcriber, so it answers `error{E_MODEL}` exactly as
 before; `kws` and `whisper` captures transcribe with Whisper.
 - Capture endpointing uses a fixed block-RMS threshold
 (`worker.CAPTURE_SILENCE_RMS`), not a VAD.
@@ -259,7 +288,9 @@ reason when `piper`, the voice or `ffmpeg` is missing.
   synthetic audio (silence, tone, noise, speech-like burst), `tests/speech.py`
   generates the Piper speech fixture for the real VAD/Whisper tests,
   `tests/fake_vad.py` is the scripted `VadModel`, `tests/fake_host.py` is the fake
-  host plus the scripted audio source it feeds, and `tests/test_main_e2e.py`
+  host plus the scripted audio source it feeds, `tests/seam_vectors.py` holds the
+  frozen seam's constants and golden vectors, `tests/test_seam_vectors.py` is the
+  conformance suite, and `tests/test_main_e2e.py`
   drives a real `python -m wake_worker` over pipes (KWS wake plus Whisper capture,
   and the exit-4 launch failures). `tests/test_models.py` and
   `tests/test_fetch_models.py` use fake files and an injected fetcher (no
