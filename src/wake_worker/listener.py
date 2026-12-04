@@ -1,0 +1,103 @@
+"""Listeners: turn a stream of 32 ms blocks into wake detections (seam v0, S8).
+
+The worker feeds one block per loop iteration while it holds a listening lease
+and acts on the `Detection` a listener returns. `SimpleSegmentListener` is a
+deliberately small placeholder: it segments by block energy so v0 has something
+that ends a segment, and T3 replaces it with the Silero VAD segmenter. It is not
+the final segmenter and is not meant to grow.
+"""
+
+from __future__ import annotations
+
+from typing import Protocol, runtime_checkable
+
+import numpy as np
+
+from .detectors import Detection, Detector
+from .detectors.base import rms
+
+
+@runtime_checkable
+class Listener(Protocol):
+    """Block-by-block wake detection with an explicit segment boundary.
+
+    `feed` is stateful: it accumulates blocks and returns a Detection only when a
+    segment finishes. `now` is the injected monotonic time of the block, so the
+    segmenter never reads a clock of its own. `reset` forgets the current
+    segment, which the worker calls after a capture.
+    """
+
+    name: str
+    """The engine name reported in `wake_detected` (the detector's own name)."""
+
+    def feed(self, block: np.ndarray, *, now: float) -> Detection | None:
+        """Consume one block; return a Detection when a segment completes."""
+
+    def reset(self) -> None:
+        """Drop the current segment without reporting anything."""
+
+
+class SimpleSegmentListener:
+    """Placeholder energy segmenter: gather loud blocks, detect on the segment.
+
+    A segment is a run of blocks whose RMS stays above `rms_threshold`. It ends
+    when a quieter block arrives or after `max_blocks` loud blocks, and only then
+    is the detector called once with the whole segment; runs shorter than
+    `min_blocks` are treated as noise and dropped. T3 replaces this class with a
+    VAD segmenter, so it intentionally carries no tuning beyond these four knobs.
+    """
+
+    def __init__(
+        self,
+        detector: Detector,
+        rms_threshold: float,
+        min_blocks: int,
+        max_blocks: int,
+    ) -> None:
+        if not rms_threshold > 0.0:
+            raise ValueError(f"rms_threshold must be > 0, got {rms_threshold}")
+        if min_blocks < 1:
+            raise ValueError(f"min_blocks must be >= 1, got {min_blocks}")
+        if max_blocks < min_blocks:
+            raise ValueError(
+                f"max_blocks must be >= min_blocks, got {max_blocks} < {min_blocks}"
+            )
+        self._detector = detector
+        self._rms_threshold = float(rms_threshold)
+        self._min_blocks = int(min_blocks)
+        self._max_blocks = int(max_blocks)
+        self._blocks: list[np.ndarray] = []
+        self._started_at: float | None = None
+
+    @property
+    def name(self) -> str:
+        return self._detector.name
+
+    def feed(self, block: np.ndarray, *, now: float) -> Detection | None:
+        samples = np.asarray(block, dtype=np.float32)
+        if rms(samples) <= self._rms_threshold:
+            return self._flush()
+        if self._started_at is None:
+            self._started_at = now
+        self._blocks.append(samples)
+        if len(self._blocks) >= self._max_blocks:
+            return self._flush()
+        return None
+
+    def reset(self) -> None:
+        self._blocks.clear()
+        self._started_at = None
+
+    def _flush(self) -> Detection | None:
+        blocks, self._blocks = self._blocks, []
+        started_at, self._started_at = self._started_at, None
+        if len(blocks) < self._min_blocks:
+            return None
+        segment = blocks[0] if len(blocks) == 1 else np.concatenate(blocks)
+        # The segment's first block is when the audio the detector judges became
+        # available, so the reported latency covers the whole segment.
+        detection = self._detector.detect(segment, started_at=started_at)
+        # The segment ended: re-arm the engine so the next utterance is judged
+        # from a clean slate instead of staying latched on this detection.
+        self._detector.reset()
+        return detection
