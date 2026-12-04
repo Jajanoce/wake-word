@@ -15,11 +15,15 @@ ignored; a missing or corrupt pinned file fails closed.
 The models root is an explicit input (ODD T8a): the worker passes
 `settings.json`'s `models_dir` resolved against its cwd. With no setting,
 `WAKE_MODELS_DIR` (the developer fallback) and then `HF_HOME`'s sibling still
-apply; the host's `<cwd>/models` is used only when that directory exists, else a
-standalone launch keeps the project cache default it had before 8d1b457. Nothing
-here needs `HOME`, `PATH`, `TMPDIR` or any `XDG_*` variable: every path is
-absolute or relative to the given cwd, which is why the worker starts under an
-empty environment.
+apply. What remains is decided by the **mode**, never by directory existence:
+a valid host `settings.json` puts the worker in host mode and its default root
+is `<cwd>/models` (whether or not that directory exists yet, so a missing model
+fails closed on a named path); every other launch -- no file, an invalid file,
+or an environment/standalone launch -- keeps the project cache default the
+standalone worker has always used, even next to an empty `<cwd>/models`.
+Nothing here needs `HOME`, `PATH`, `TMPDIR` or any `XDG_*` variable: every path
+is absolute or relative to the given cwd, which is why the worker starts under
+an empty environment.
 
 Whisper: `research/whisper-wake/model-lock.json` pins the repository, the full
 revision and the total byte count of each CTranslate2 model, plus the sha256 of
@@ -41,6 +45,12 @@ from typing import Final
 
 PROJECT_CACHE: Final = Path(__file__).resolve().parents[5] / ".build-cache" / "wake"
 """The project's SSD cache root: the standalone models fallback, the bench corpus."""
+
+HOST_MODE: Final = "host"
+"""A valid host `settings.json` was loaded: the default root is `<cwd>/models`."""
+STANDALONE_MODE: Final = "standalone"
+"""No valid settings file: the project cache stays the default standalone root."""
+MODES: Final = (HOST_MODE, STANDALONE_MODE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,14 +189,19 @@ def resolve_root(
     *,
     environ: Mapping[str, str] | None = None,
     cwd: str | Path | None = None,
+    mode: str = STANDALONE_MODE,
 ) -> Path:
-    """The models root: the setting, `WAKE_MODELS_DIR`, `HF_HOME`, cwd, cache.
+    """The models root: the setting, `WAKE_MODELS_DIR`, `HF_HOME`, then the mode.
 
     A relative value resolves against `cwd` (the worker's data directory), never
-    against an environment variable. Without a setting or a variable, an existing
-    `<cwd>/models` wins; otherwise the root is the project cache default every
-    launch had before 8d1b457, so a standalone worker keeps its verified models.
+    against an environment variable. The last fallback is the mode, not a
+    directory check: `host` (a valid `settings.json` was loaded) is `<cwd>/models`
+    whether or not it exists, so a missing model fails closed on that named path;
+    `standalone` (no file, an invalid file, or the fetch CLI) is the project cache
+    the standalone worker always used, even next to an empty `<cwd>/models`.
     """
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {', '.join(MODES)}; got {mode!r}")
     source = os.environ if environ is None else environ
     base = Path.cwd() if cwd is None else Path(cwd)
     value = str(models_dir or source.get("WAKE_MODELS_DIR") or "")
@@ -196,8 +211,9 @@ def resolve_root(
     hf_home = source.get("HF_HOME")
     if hf_home:
         return Path(hf_home).expanduser().parent / "models"
-    local = base / "models"
-    return local if local.is_dir() else PROJECT_CACHE / "models"
+    if mode == HOST_MODE:
+        return base / "models"
+    return PROJECT_CACHE / "models"
 
 
 def model_dir(spec: ModelSpec, root: str | Path | None = None) -> Path:
@@ -239,15 +255,18 @@ def verify(spec: ModelSpec, root: str | Path | None = None) -> list[str]:
 
 
 def ensure(
-    spec: ModelSpec, root: str | Path | None = None, download: bool = False
+    spec: ModelSpec, download: bool = False, *, root: str | Path | None = None
 ) -> Path:
     """Return the model directory, or raise unless the model verifies.
 
-    `download=True` delegates to `fetch_models.download` (the only network path)
-    and verifies again afterwards. Verification always decides usability: a
-    download that leaves a wrong file still fails closed. The download writes
-    into `resolve_root(None)` (the CLI's root), so an explicit `root` describes
-    an already-fetched tree.
+    `ensure(spec, True)` means `download=True` (the positional shape callers had
+    before the explicit root existed); `root` is keyword-only, so a path can never
+    be mistaken for the download flag. `download=True` delegates to
+    `fetch_models.download` (the only network path) and verifies again afterwards.
+    Verification always decides usability: a download that leaves a wrong file
+    still fails closed. The download writes into `resolve_root(None)` (the CLI's
+    root, a standalone mode), so an explicit `root` describes an already-fetched
+    tree.
     """
     problems = verify(spec, root)
     if problems and download:

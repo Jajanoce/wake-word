@@ -17,7 +17,15 @@ the file invalid, and an invalid or missing file never crashes the worker: the
 safe defaults apply and one line on stderr (via `logging`, never stdout) says
 why. Every settings key inside `values` is optional; an absent key uses its
 documented default, and a valid file is the only settings source (the
-environment is not mixed in key by key).
+environment is not mixed in key by key). An empty (or whitespace-only) `phrase`
+is a missing phrase, not a broken file: the default phrase applies, one stderr
+line says so, and every other value is kept -- the host sends "" for an unset
+string setting.
+
+`load_settings` reports which source produced the values on the returned
+`EngineSettings.source` (`file`, `env` or `defaults`). `EngineSettings.mode`
+derives the models-root policy from it: a valid file means host mode and its
+`<cwd>/models` default, everything else keeps the standalone project cache.
 
 `models_dir` keeps `WAKE_MODELS_DIR` as a fallback because it is a path, not a
 value the host displays: see `wake_worker.models.resolve_root`.
@@ -35,6 +43,7 @@ from typing import Any, Final
 
 from .engines import (
     DEVICES,
+    FILE_SOURCE,
     WHISPER_MODELS,
     EngineSettings,
 )
@@ -59,12 +68,18 @@ Validator = Callable[[Any], Any]
 
 
 def _phrase(value: Any) -> str:
+    """A phrase up to `PHRASE_MAX_CHARS` after trim; an empty one means the default.
+
+    An empty or whitespace-only phrase is not a broken file: the loader falls
+    back to the default phrase and logs one line. A wrong type or an oversize
+    phrase still invalidates the whole file.
+    """
     if not isinstance(value, str):
         raise ValueError("phrase must be a string")
     text = value.strip()
-    if not 1 <= len(text) <= PHRASE_MAX_CHARS:
+    if len(text) > PHRASE_MAX_CHARS:
         raise ValueError(
-            f"phrase must be 1..{PHRASE_MAX_CHARS} characters after trim; "
+            f"phrase must be at most {PHRASE_MAX_CHARS} characters after trim; "
             f"got {len(text)}"
         )
     return text
@@ -196,19 +211,29 @@ def load_settings(
     """The worker's settings: the valid file's values, else the environment.
 
     Called once, before the engine starts. `cwd` is the package data directory
-    the host launches into; only `<cwd>/settings.json` is read.
+    the host launches into; only `<cwd>/settings.json` is read. `source` on the
+    result says which input won, because the models root mode depends on it.
     """
     values = read_file(Path(cwd) / SETTINGS_NAME)
     if values is None:
         source = os.environ if environ is None else environ
         return EngineSettings.from_environment(source)
     defaults = EngineSettings()
+    phrase = values.get("phrase", defaults.phrase)
+    if not phrase:
+        log.info(
+            "settings: %s has an empty phrase; using the default %r",
+            Path(cwd) / SETTINGS_NAME,
+            defaults.phrase,
+        )
+        phrase = defaults.phrase
     return EngineSettings(
         engine=values.get("engine", defaults.engine),
         whisper_model=values.get("whisper_model", defaults.whisper_model),
         device=values.get("device", defaults.device),
-        phrase=values.get("phrase", defaults.phrase),
+        phrase=phrase,
         dev_wav=values.get("dev_wav_path") or None,
         handoff=values.get("handoff", defaults.handoff),
         models_dir=values.get("models_dir", defaults.models_dir),
+        source=FILE_SOURCE,
     )

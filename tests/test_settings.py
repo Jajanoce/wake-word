@@ -56,8 +56,6 @@ INVALID_FILES = [
      '{"schemaVersion":1,"modId":"utsuwa.other","values":{}}'),
     ("phrase is not a string",
      '{"schemaVersion":1,"modId":"utsuwa.wake","values":{"phrase":3}}'),
-    ("phrase is empty after trim",
-     '{"schemaVersion":1,"modId":"utsuwa.wake","values":{"phrase":"   "}}'),
     ("phrase is too long",
      '{"schemaVersion":1,"modId":"utsuwa.wake","values":{"phrase":"%s"}}' % ("a" * 65)),
     ("engine is unknown",
@@ -97,8 +95,7 @@ NEEDLES = {
     "boolean schema version": "schemaVersion",
     "wrong mod id": "modId",
     "phrase is not a string": "phrase",
-    "phrase is empty after trim": "phrase",
-    "phrase is too long": "1..64",
+    "phrase is too long": "64",
     "engine is unknown": "engine",
     "whisper model is unknown": "whisper_model",
     "device is unknown": "device",
@@ -149,6 +146,7 @@ def test_a_valid_file_supplies_every_value(tmp_path):
         dev_wav="audio/dev.wav",
         handoff=False,
         models_dir="models",
+        source="file",
     )
 
 
@@ -219,6 +217,78 @@ def test_the_phrase_is_trimmed(tmp_path):
     )
 
     assert load_settings(tmp_path, environ={}).phrase == "Makise"
+
+
+@pytest.mark.parametrize("phrase", ["", "   "], ids=["empty", "whitespace-only"])
+def test_an_empty_phrase_keeps_every_other_value_and_uses_the_default(
+    tmp_path, caplog, phrase
+):
+    # An empty phrase is a missing phrase, not a broken file: the host may send
+    # "" for an unset string setting and lose nothing else.
+    write_settings(
+        tmp_path,
+        {
+            "schemaVersion": 1,
+            "modId": "utsuwa.wake",
+            "values": {
+                "phrase": phrase,
+                "models_dir": "shared/models",
+                "dev_wav_path": "audio/dev.wav",
+            },
+        },
+    )
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        settings = load_settings(tmp_path, environ={})
+
+    assert settings.phrase == "Makise"
+    assert settings.models_dir == "shared/models"
+    assert settings.dev_wav == "audio/dev.wav"
+    assert settings.source == "file"
+    records = records_for(caplog)
+    assert len(records) == 2, [record.getMessage() for record in records]
+    phrase_lines = [
+        record for record in records if "empty phrase" in record.getMessage()
+    ]
+    assert len(phrase_lines) == 1
+    assert "default" in phrase_lines[0].getMessage()
+    assert "Makise" in phrase_lines[0].getMessage()
+    assert phrase_lines[0].levelno == logging.INFO
+
+
+# --- which source produced the values (decides the models root mode) ------
+
+
+def test_a_valid_file_reports_the_file_and_the_host_mode(tmp_path):
+    write_settings(tmp_path, VALID_DOCUMENT)
+
+    settings = load_settings(tmp_path, environ={})
+
+    assert settings.source == "file"
+    assert settings.mode == "host"
+
+
+def test_the_environment_reports_the_standalone_mode(tmp_path):
+    settings = load_settings(tmp_path, environ={"WAKE_ENGINE": "kws"})
+
+    assert settings.source == "env"
+    assert settings.mode == "standalone"
+
+
+def test_without_a_file_or_a_variable_the_defaults_are_the_source(tmp_path):
+    settings = load_settings(tmp_path, environ={})
+
+    assert settings.source == "defaults"
+    assert settings.mode == "standalone"
+
+
+def test_an_invalid_file_reports_the_defaults_as_the_source(tmp_path):
+    write_settings_text(tmp_path, '{"schemaVersion": 9}')
+
+    settings = load_settings(tmp_path, environ={})
+
+    assert settings.source == "defaults"
+    assert settings.mode == "standalone"
 
 
 def test_a_missing_key_uses_its_default(tmp_path):

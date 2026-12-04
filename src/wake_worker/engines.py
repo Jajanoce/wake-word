@@ -11,7 +11,13 @@ Settings arrive from `settings.json` in the worker's cwd (the host's file, see
 | `WAKE_PHRASE` | any phrase with a word character | `Makise` |
 | `WAKE_DEV_WAV` | a 16 kHz mono 16-bit WAV path | unset |
 | `WAKE_HANDOFF` | `on`, `off` | `on` |
-| `WAKE_MODELS_DIR` | the models root | `<cwd>/models` |
+| `WAKE_MODELS_DIR` | the models root | the mode default (see below) |
+
+The models root follows the settings source: a **valid `settings.json`** means the
+host mode, so the default root is `<cwd>/models` (present or not); no file, an
+invalid file or an environment-only launch keep the standalone mode and its
+project cache. `WAKE_MODELS_DIR` and `HF_HOME` still apply before either default
+(see `wake_worker.models.resolve_root`).
 
 The defaults are the D-W2 measurement's recommendation (RESULTS.md §6): in that
 corpus whisper-small is the only configuration with no false positive anywhere
@@ -56,6 +62,18 @@ from .worker import Transcriber
 ENGINES: Final = ("kws", "whisper", "energy")
 WHISPER_MODELS: Final = ("base", "small")
 DEVICES: Final = ("auto", "cpu", "cuda")
+FILE_SOURCE: Final = "file"
+"""A valid `settings.json`: the host launch, whose default root is `<cwd>/models`."""
+ENVIRONMENT_VARIABLES: Final = (
+    "WAKE_ENGINE",
+    "WAKE_WHISPER_MODEL",
+    "WAKE_DEVICE",
+    "WAKE_PHRASE",
+    "WAKE_DEV_WAV",
+    "WAKE_HANDOFF",
+    "WAKE_MODELS_DIR",
+)
+"""The developer fallback variables; none set means the safe defaults."""
 
 ENERGY_RMS_THRESHOLD: Final = 0.02
 ENERGY_MIN_DURATION_MS: Final = 100.0
@@ -89,6 +107,19 @@ class EngineSettings:
     Resolved by `models.resolve_root` against the worker's cwd: an absolute path
     or a path relative to the data directory, never an environment requirement.
     """
+    source: str = "defaults"
+    """Which source produced the values: `file`, `env` or `defaults` (metadata).
+
+    Provenance, not a value the host supplies: `mode` derives the models root
+    policy from it, so a valid settings file selects the host's `<cwd>/models`.
+    """
+
+    @property
+    def mode(self) -> str:
+        """`host` after a valid settings file, otherwise the standalone mode."""
+        if self.source == FILE_SOURCE:
+            return models.HOST_MODE
+        return models.STANDALONE_MODE
 
     @classmethod
     def from_environment(
@@ -106,6 +137,7 @@ class EngineSettings:
         _check("WAKE_WHISPER_MODEL", whisper_model, WHISPER_MODELS)
         _check("WAKE_DEVICE", device, DEVICES)
         _check("WAKE_HANDOFF", handoff, ("on", "off"))
+        configured = any(source.get(name) for name in ENVIRONMENT_VARIABLES)
         return cls(
             engine=engine,
             whisper_model=whisper_model,
@@ -113,6 +145,7 @@ class EngineSettings:
             phrase=phrase,
             dev_wav=dev_wav,
             handoff=handoff == "on",
+            source="env" if configured else "defaults",
         )
 
 
@@ -136,7 +169,7 @@ class Engine:
 def _ensure(spec: models.ModelSpec, root: Path) -> Path:
     """The verified model directory under `root`, or a launch-time config error."""
     try:
-        return models.ensure(spec, root)
+        return models.ensure(spec, root=root)
     except models.ModelNotAvailable as exc:
         raise EngineConfigError(
             f"{exc}; fetch it with "
@@ -180,7 +213,7 @@ def build_engine(settings: EngineSettings) -> Engine:
         return Engine(name="energy", listener_factory=build_placeholder)
 
     whisper_spec = WHISPER_SPECS[settings.whisper_model]
-    root = models.resolve_root(settings.models_dir)
+    root = models.resolve_root(settings.models_dir, mode=settings.mode)
     if settings.engine == "kws":
         detector = KwsDetector(_ensure(models.KWS, root), phrase=settings.phrase)
         _, whisper_engine = _whisper_engine(settings, whisper_spec, root)

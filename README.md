@@ -81,13 +81,13 @@ is optional inside a valid file:
 
 | key | type | default | meaning |
 | --- | --- | --- | --- |
-| `phrase` | string, 1..64 characters after trim | `"Makise"` | S6 wake phrase |
+| `phrase` | string, up to 64 characters after trim; empty or whitespace-only means the default | `"Makise"` | S6 wake phrase |
 | `engine` | `whisper`, `kws` | `"whisper"` | wake engine; `energy` is accepted for tests only and never advertised |
 | `whisper_model` | `base`, `small` | `"small"` | CTranslate2 model for the Whisper engine and every capture |
 | `device` | `auto`, `cpu`, `cuda` | `"auto"` | `auto` tries CUDA `float16` and falls back to CPU `int8` |
 | `handoff` | JSON boolean | `true` | reuse the detected wake segment for `capture` (T7) |
 | `dev_wav_path` | string | `""` | developer-only WAV source instead of a microphone; absolute or relative to the cwd |
-| `models_dir` | string | `""` | models root; absolute or relative to the cwd; empty means `<cwd>/models` when it exists, else the project cache |
+| `models_dir` | string | `""` | models root; absolute or relative to the cwd; empty uses the mode default: `<cwd>/models` after a valid file, else the project cache |
 
 `models_dir` is this worker's addition to the supervisor's list of settings: the
 seam's launch environment carries no `HF_HOME`, so the host has to be able to say
@@ -99,7 +99,30 @@ over the **safe defaults**. One unknown key at any level, a wrong type, a wrong
 `schemaVersion` or `modId`, a duplicate JSON key, a non-finite number or
 malformed JSON invalidates the **whole** file: the fallback applies and one
 `settings:` line on stderr says why (never stdout, and the worker never crashes
-on it). A missing file is normal and also logs one line.
+on it). A missing file is normal and also logs one line. An **empty phrase** is
+the one value that does not invalidate the file: `""` (or whitespace) is a
+missing phrase, so the default phrase applies, one extra `settings:` line says
+so, and every other value is kept -- the host sends `""` for an unset string
+setting.
+
+### Where the models live
+
+The models root decides which model the worker verifies and loads, and it is
+chosen in this order:
+
+1. a non-empty `models_dir` setting (absolute, or relative to the cwd);
+2. `WAKE_MODELS_DIR` (developer fallback, still supported);
+3. the `models` sibling of `HF_HOME` when that is set;
+4. the **mode default**: a valid `settings.json` was loaded -> `<cwd>/models`,
+   whether or not that directory exists yet; no file, an invalid file, or an
+   environment/standalone launch -> the project cache
+   `.build-cache/wake/models` (the pre-T8a standalone root).
+
+The mode decides, never directory existence: an existing empty `<cwd>/models`
+is ignored without a settings file, and a valid file fails closed on
+`<cwd>/models` when the model is missing there (exit 4 names that root).
+`WAKE_MODELS_DIR` beats the mode default even in host mode, because it is a
+path, not a value the host displays.
 
 ### Developer environment (fallback)
 
@@ -115,7 +138,7 @@ They apply only when `settings.json` is absent or invalid:
 | `WAKE_PHRASE` | S6 wake phrase; defaults to `Makise`. It reaches both real engines, and each derives its hint prompt from it (`Vocabulario: Makise.`). The energy placeholder ignores it. |
 | `WAKE_DEV_WAV` | Developer-only audio: a 16 kHz mono 16-bit WAV replayed block by block through `WavFileSource`. Unset means there is no microphone backend yet, so a `lease_granted` is answered with `error{E_AUDIO_DEVICE}`. |
 | `WAKE_HANDOFF` | `on` (default) or `off`: answer `capture` from the VAD segment that produced the wake (one-breath «Makise, abre la ventana») instead of recording a second utterance. Note the file uses a JSON boolean, the variable `on`/`off`. See [Wake-utterance handoff](#wake-utterance-handoff-t7). |
-| `WAKE_MODELS_DIR` | models root; defaults to the `models` sibling of `HF_HOME` when that is set, else `<cwd>/models` when that directory exists, else the project cache `.build-cache/wake/models`. |
+| `WAKE_MODELS_DIR` | models root; defaults to the `models` sibling of `HF_HOME` when that is set, else the mode default (`.build-cache/wake/models` for the standalone launch this variable belongs to). |
 
 ### Empty environment
 
@@ -123,8 +146,9 @@ The host launches the process with an **empty** environment (`env_clear()`: no
 `PATH`, no `HOME`), `argv` = the entry only, and cwd = the package data
 directory (spec Addendum A.3). Nothing the worker needs comes from a variable:
 the settings file is relative to the cwd, every configured path is absolute or
-cwd-relative, and the models root is `<cwd>/models` when the host created that
-directory, else the project cache the standalone worker always used. `HOME`, `PATH`,
+cwd-relative, and the models root is the project cache: with no settings file the
+worker is a standalone launch, so it does not adopt a `<cwd>/models` directory.
+`HOME`, `PATH`,
 `HF_HOME`, `TMPDIR` and the `XDG_*` variables are never required. The tests
 spawn the interpreter with `env={}` (a `-I -c` bootstrap supplies the module
 path, so not even `PYTHONPATH` is used), drive the real frame codec, and check
@@ -187,13 +211,29 @@ root outside a `.build-cache` directory. The package holds exactly two files:
 | file | content |
 | --- | --- |
 | `manifest.json` | the frozen manifest v2 (`schemaVersion` 2, `kind: "process"`, id `utsuwa.wake`, `hostApi` 1.0.0, `entry` `run.sh`, one `linux` `platforms` row for this machine's arch with the SHA-256 of the entry file as `digest`, the three capabilities, and the seven settings shapes of the table above; `engine` offers only `whisper`/`kws`) |
-| `run.sh` | the entry: `#!/bin/sh` then `PYTHONPATH='<abs src>' exec '<abs python>' -m wake_worker` |
+| `run.sh` | the entry: `#!/bin/sh` then `PYTHONPATH='<abs src>' exec '<abs python>' -P -m wake_worker` |
 
 `manifest.template.json` is the source manifest with an all-zero placeholder
-digest; the builder fills the host `arch` and the digest of the entry it writes,
-then re-reads the entry and re-hashes it before reporting success. The package
-directory is mode `0700`, the entry `0755`, and nothing inside is a symlink (the
-host rejects one, spec A.3).
+digest; the builder fills the host `arch` and the digest of the entry it writes.
+The package directory is mode `0700`, the entry `0755`, and nothing inside is a
+symlink (the host rejects one, spec A.3).
+
+The build is **atomic and never follows a link**. Both files are written as
+fresh regular files in a staging directory under the output root (inside
+`.build-cache/wake/package/`), re-read and re-hashed there, and only then is the
+finished directory renamed into place: an existing package is renamed aside
+first, the staging directory becomes `utsuwa.wake/`, and only then is the old
+directory deleted. An interruption at any point therefore leaves the previous
+complete package or no package at all -- never a directory whose manifest digest
+does not match its entry, and after a successful build the package holds exactly
+the two files. A symlink planted at `run.sh` or `manifest.json` is replaced by
+the rename without its target being written; a symlinked `utsuwa.wake` directory
+is refused with a clear error and exit `1`.
+
+The entry runs Python with `-P` (safe path, python >= 3.11), so the package data
+directory, which is the launch cwd, never lands on `sys.path`: a `wake_worker`
+module or package left there cannot shadow the real one. `PYTHONPATH` still
+supplies the absolute `src/` the entry bakes in.
 
 **Not relocatable, not distributable.** `run.sh` bakes the absolute interpreter
 and module paths of this machine, which is what makes it work with `env={}` and
@@ -228,9 +268,10 @@ PYTHONPATH=src uv run python -m wake_worker.fetch_models kws
 
 The seven pinned files land under the resolved models root: `WAKE_MODELS_DIR` if
 set, else the `models` sibling of `HF_HOME` (with `env.sh`,
-`.../.build-cache/wake/models`), else `<cwd>/models` when that directory exists,
-else that same project cache: an older standalone launch keeps finding what it
-already verified. The worker does not rely on
+`.../.build-cache/wake/models`), else the standalone default for a CLI run, that
+same project cache: an older standalone launch keeps finding what it already
+verified, and a `<cwd>/models` directory never silently captures the download.
+The worker does not rely on
 the CLI's choice: it reads its own `models_dir` setting (absolute, or relative to
 its cwd). A model that already verifies is left untouched; no existing file is ever
 overwritten; every download is checked against the pin and the command reports
@@ -483,13 +524,14 @@ reason when `piper`, the voice or `ffmpeg` is missing.
 - `src/wake_worker/core/` — the vendored legacy core: ring buffer, Silero VAD,
   VAD segmenter, phrase matcher (see above).
 - `src/wake_worker/models.py` — the pinned model registry (`ModelSpec`,
-  `model_dir`, fail-closed `verify`, `ensure`).
+  `model_dir`, fail-closed `verify`, `ensure`) and the mode-based models root.
 - `src/wake_worker/fetch_models.py` — the explicit `python -m
   wake_worker.fetch_models kws` downloader; the only network path.
 - `src/wake_worker/worker.py` — the seam state machine: handshake, leases, pause/
   resume, listen, capture, ping, quit, and the exit codes above.
 - `src/wake_worker/settings.py` — the host's `settings.json`: strict validation,
-  the environment fallback, the safe-default fallback and its one stderr line.
+  the environment fallback, the safe-default fallback and its one stderr line,
+  and the reported source that selects the models-root mode.
 - `src/wake_worker/package/` — the developer-only manifest v2
   (`manifest.template.json`) and its builder `build_dev_package.py`.
 - `src/wake_worker/__main__.py` — the process entry point: claims stdout, configures

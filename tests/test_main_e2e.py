@@ -661,29 +661,71 @@ def test_a_missing_model_setting_fails_closed_with_an_empty_environment(tmp_path
     assert b"Traceback" not in process.stderr
 
 
-def test_an_invalid_settings_file_uses_the_defaults_with_an_empty_environment(tmp_path):
+@pytest.mark.parametrize("existing_models", [False, True], ids=["absent", "present"])
+def test_a_valid_settings_file_without_models_dir_uses_the_cwd_models_root(
+    tmp_path, existing_models
+):
+    """The mode decides the root: a valid file means `<cwd>/models`, present or not."""
+    data_dir = tmp_path / "data"
+    write_settings(data_dir, {})
+    if existing_models:
+        (data_dir / "models").mkdir()
+        (data_dir / "models" / "stale.bin").write_bytes(b"not a model")
+
+    process = run_without_environment(data_dir)
+
+    assert process.returncode == 4, process.stderr.decode(errors="replace")
+    assert process.stdout == b"", "a worker that cannot listen must not write stdout"
+    assert b"settings:" in process.stderr and b"loaded" in process.stderr
+    assert str(data_dir / "models" / "whisper-small").encode() in process.stderr
+    assert b"Traceback" not in process.stderr
+
+
+@pytest.mark.skipif(bool(STANDALONE_PROBLEMS), reason="; ".join(STANDALONE_PROBLEMS))
+def test_an_invalid_settings_file_falls_back_to_the_standalone_cache(tmp_path):
+    """An invalid file is the standalone mode: the cwd models dir is ignored."""
     data_dir = tmp_path / "data"
     (data_dir / "models").mkdir(parents=True)
     (data_dir / SETTINGS).write_text('{"schemaVersion": 9}', encoding="utf-8")
 
-    process = run_without_environment(data_dir)
+    process = spawn_without_environment(data_dir)
+    try:
+        host = ChildHost(process)
+        host.send(p.make_hello(session_token=TOKEN, generation=1))
+        assert host.read()["type"] == "ready"
+        assert host.read() == p.make_status(state="paused")
+        host.send(p.make_quit())
+        assert host.read() == p.make_status(state="stopped")
+        assert host.read_until_eof() == []
+        assert process.wait(timeout=TIMEOUT * 2) == 0
+    finally:
+        stderr = finish(process)
 
-    assert process.returncode == 4, process.stderr.decode(errors="replace")
-    assert process.stdout == b""
-    assert b"settings:" in process.stderr and b"invalid" in process.stderr
-    # The defaults (whisper/small) are what fails closed, at the cwd models root.
-    assert str(data_dir / "models" / "whisper-small").encode() in process.stderr
-    assert b"Traceback" not in process.stderr
+    assert b"settings:" in stderr and b"invalid" in stderr
+    assert b"engine=whisper models=whisper-small" in stderr
+    assert b"Traceback" not in stderr
 
 
-def test_a_missing_settings_file_uses_the_defaults_with_an_empty_environment(tmp_path):
+@pytest.mark.skipif(bool(STANDALONE_PROBLEMS), reason="; ".join(STANDALONE_PROBLEMS))
+def test_a_missing_settings_file_ignores_an_unrelated_cwd_models_directory(tmp_path):
+    """No file is the standalone mode: an existing `<cwd>/models` is not the root."""
     data_dir = tmp_path / "data"
     (data_dir / "models").mkdir(parents=True)
+    (data_dir / "models" / "stale.bin").write_bytes(b"not a model")
 
-    process = run_without_environment(data_dir)
+    process = spawn_without_environment(data_dir)
+    try:
+        host = ChildHost(process)
+        host.send(p.make_hello(session_token=TOKEN, generation=1))
+        assert host.read()["type"] == "ready"
+        assert host.read() == p.make_status(state="paused")
+        host.send(p.make_quit())
+        assert host.read() == p.make_status(state="stopped")
+        assert host.read_until_eof() == []
+        assert process.wait(timeout=TIMEOUT * 2) == 0
+    finally:
+        stderr = finish(process)
 
-    assert process.returncode == 4, process.stderr.decode(errors="replace")
-    assert process.stdout == b""
-    assert b"settings:" in process.stderr and b"not found" in process.stderr
-    assert str(data_dir / "models" / "whisper-small").encode() in process.stderr
-    assert b"Traceback" not in process.stderr
+    assert b"settings:" in stderr and b"not found" in stderr
+    assert b"engine=whisper models=whisper-small" in stderr
+    assert b"Traceback" not in stderr

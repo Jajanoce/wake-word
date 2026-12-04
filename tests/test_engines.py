@@ -79,7 +79,8 @@ def fake_stack(monkeypatch):
     roots: list[Path] = []
     kws_instances: list[FakeDetector] = []
 
-    def ensure(spec, root=None):
+    def ensure(spec, download=False, *, root=None):
+        assert download is False, "the worker never downloads at launch"
         ensured.append(spec)
         roots.append(root)
         return Path("/fake") / spec.name
@@ -231,7 +232,7 @@ def test_the_empty_environment_builds_whisper_small_on_auto(fake_stack):
 def test_a_missing_or_corrupt_model_is_a_launch_config_error(
     monkeypatch, engine_name, missing
 ):
-    def ensure(spec, root=None):
+    def ensure(spec, download=False, *, root=None):
         raise models.ModelNotAvailable(
             f"{spec.name} model is not usable in /models/{spec.name}: missing"
         )
@@ -249,6 +250,33 @@ def test_the_models_dir_setting_reaches_ensure(fake_stack, tmp_path):
     build_engine(EngineSettings(engine="whisper", models_dir=str(tmp_path)))
 
     assert fake_stack["roots"] == [tmp_path]
+
+
+def test_a_host_settings_file_selects_the_cwd_models_root(
+    fake_stack, tmp_path, monkeypatch
+):
+    # A valid settings.json was loaded: the default root is `<cwd>/models`, even
+    # when that directory does not exist yet.
+    monkeypatch.delenv("WAKE_MODELS_DIR", raising=False)
+    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    build_engine(EngineSettings(engine="whisper", source="file"))
+
+    assert fake_stack["roots"] == [tmp_path / "models"]
+
+
+def test_a_standalone_launch_keeps_the_project_cache_root(
+    fake_stack, tmp_path, monkeypatch
+):
+    monkeypatch.delenv("WAKE_MODELS_DIR", raising=False)
+    monkeypatch.delenv("HF_HOME", raising=False)
+    (tmp_path / "models").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    build_engine(EngineSettings(engine="whisper"))
+
+    assert fake_stack["roots"] == [models.PROJECT_CACHE / "models"]
 
 
 def test_energy_keeps_the_test_placeholder_and_needs_no_model(monkeypatch):

@@ -149,3 +149,21 @@ def test_main_rejects_an_unknown_model_name():
         fetch_models.main(["whisper"])
 
     assert raised.value.code == 2
+
+
+def test_the_fetch_destination_is_the_project_cache_for_a_standalone_cwd(
+    tmp_path, monkeypatch
+):
+    """The CLI writes into the same root function the worker resolves.
+
+    A standalone launch (no settings file) is not decided by an existing
+    `<cwd>/models` directory: it keeps writing to the project cache, the root
+    the standalone worker reads, so the two never disagree.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "models").mkdir()
+    monkeypatch.delenv("WAKE_MODELS_DIR", raising=False)
+    monkeypatch.delenv("HF_HOME", raising=False)
+    spec, _ = make_spec()
+
+    assert models.model_dir(spec) == models.PROJECT_CACHE / "models" / "fake"

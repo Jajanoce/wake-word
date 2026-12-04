@@ -9,6 +9,7 @@ and resolve its directory from `HF_HOME` or the test-only `WAKE_MODELS_DIR`.
 from __future__ import annotations
 
 import hashlib
+import inspect
 from pathlib import Path
 
 import pytest
@@ -230,18 +231,110 @@ def test_ensure_downloads_once_and_then_returns_the_directory(tmp_path, monkeypa
     assert models.verify(spec) == []
 
 
-# --- an explicit models root (the settings file, T8a) ---------------------
+def test_ensure_takes_download_as_the_second_positional_argument(
+    tmp_path, monkeypatch
+):
+    # `ensure(spec, True)` must keep meaning download=True, not a positional root.
+    monkeypatch.setenv("WAKE_MODELS_DIR", str(tmp_path))
+    spec, data = make_spec()
+    calls: list[models.ModelSpec] = []
+
+    def fake_download(specification, **_kwargs):
+        calls.append(specification)
+        write_model(tmp_path, data)
+        return tmp_path / "fake"
+
+    monkeypatch.setattr(fetch_models, "download", fake_download)
+
+    assert models.ensure(spec, True) == tmp_path / "fake"
+    assert calls == [spec]
 
 
-def test_resolve_root_uses_models_in_the_cwd_when_that_directory_exists(tmp_path):
+def test_ensure_names_the_root_it_used(tmp_path, monkeypatch):
+    # The launch error (exit 4) must name the root the mode resolved to.
+    monkeypatch.delenv("WAKE_MODELS_DIR", raising=False)
+    monkeypatch.delenv("HF_HOME", raising=False)
+    spec, _ = make_spec()
+
+    with pytest.raises(models.ModelNotAvailable) as raised:
+        models.ensure(spec)
+
+    assert str(models.PROJECT_CACHE / "models" / "fake") in str(raised.value)
+
+
+def test_ensure_root_is_keyword_only():
+    # The positional shape stays `ensure(spec, download)`: a path can never be
+    # mistaken for the download flag, and a download never comes from a root.
+    parameters = inspect.signature(models.ensure).parameters
+
+    assert list(parameters) == ["spec", "download", "root"]
+    assert parameters["download"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert parameters["root"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+# --- the models root: the setting, the variable, HF_HOME, then the mode ----
+
+
+def test_resolve_root_uses_the_cwd_models_in_host_mode_without_the_directory(
+    tmp_path,
+):
+    # A valid settings.json was loaded: the host's default root is <cwd>/models
+    # whether or not it exists yet (a missing model fails closed on that path).
+    assert models.resolve_root(environ={}, cwd=tmp_path, mode="host") == (
+        tmp_path / "models"
+    )
+
+
+def test_resolve_root_uses_the_cwd_models_in_host_mode_with_an_existing_one(
+    tmp_path,
+):
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "stale.bin").write_bytes(b"not a model")
+
+    assert models.resolve_root(environ={}, cwd=tmp_path, mode="host") == (
+        tmp_path / "models"
+    )
+
+
+def test_resolve_root_ignores_an_existing_cwd_models_directory_when_standalone(
+    tmp_path,
+):
+    # The mode decides, not directory existence: a standalone launch keeps the
+    # project cache even next to an empty `<cwd>/models`.
     (tmp_path / "models").mkdir()
 
-    assert models.resolve_root(environ={}, cwd=tmp_path) == tmp_path / "models"
+    assert models.resolve_root(environ={}, cwd=tmp_path) == (
+        models.PROJECT_CACHE / "models"
+    )
+    assert models.resolve_root(environ={}, cwd=tmp_path, mode="standalone") == (
+        models.PROJECT_CACHE / "models"
+    )
 
 
-def test_resolve_root_keeps_the_standalone_cache_without_a_cwd_models_dir(tmp_path):
-    # R4-001: a standalone launch with no cwd models dir keeps the old root.
-    assert models.resolve_root(environ={}, cwd=tmp_path) == models.PROJECT_CACHE / "models"
+def test_resolve_root_rejects_an_unknown_mode(tmp_path):
+    with pytest.raises(ValueError, match="mode"):
+        models.resolve_root(environ={}, cwd=tmp_path, mode="elsewhere")
+
+
+def test_resolve_root_keeps_the_variable_and_hf_home_before_the_mode(tmp_path):
+    assert (
+        models.resolve_root(
+            "",
+            environ={"WAKE_MODELS_DIR": str(tmp_path / "override")},
+            cwd=tmp_path,
+            mode="host",
+        )
+        == tmp_path / "override"
+    )
+    assert (
+        models.resolve_root(
+            "",
+            environ={"HF_HOME": str(tmp_path / "cache" / "hf")},
+            cwd=tmp_path,
+            mode="host",
+        )
+        == tmp_path / "cache" / "models"
+    )
 
 
 def test_resolve_root_resolves_a_relative_setting_against_the_cwd(tmp_path):
@@ -286,4 +379,4 @@ def test_verify_and_ensure_take_an_explicit_root(tmp_path, monkeypatch):
     write_model(tmp_path / "cache", data)
 
     assert models.verify(spec, tmp_path / "cache") == []
-    assert models.ensure(spec, tmp_path / "cache") == tmp_path / "cache" / "fake"
+    assert models.ensure(spec, root=tmp_path / "cache") == tmp_path / "cache" / "fake"
