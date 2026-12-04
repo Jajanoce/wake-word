@@ -86,10 +86,10 @@ class MemoryTransport:
                 raise TransportClosed("transport is closed")
             if self._peer_gone:
                 raise TransportClosed("peer closed the transport")
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                return None
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             try:
+                # `timeout=0` polls once instead of skipping the queue: a worker
+                # servicing an audio stream must still see a queued message.
                 chunk = self._inbox.get(timeout=remaining)
             except queue.Empty:
                 return None
@@ -105,6 +105,16 @@ class MemoryTransport:
         if self._closed or (self._peer is not None and self._peer._closed):
             raise TransportClosed("transport is closed")
         self._outbox.put(encode_frame(msg))
+
+    def write_raw(self, data: bytes) -> None:
+        """Push raw bytes at the peer, bypassing the encoder.
+
+        The fake host's fatal-frame probe: only a peer that can emit bytes the
+        codec never produced can prove the worker treats them as fatal.
+        """
+        if self._closed or (self._peer is not None and self._peer._closed):
+            raise TransportClosed("transport is closed")
+        self._outbox.put(bytes(data))
 
     def close(self) -> None:
         if self._closed:
@@ -138,9 +148,9 @@ class StdioTransport:
             raise TransportClosed("stdin reached end of file")
         deadline = None if timeout is None else time.monotonic() + timeout
         while not self._pending:
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                return None
+            # `timeout=0` must still poll: select with a zero timeout reports the
+            # bytes already there, which is what a busy worker needs.
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             try:
                 # `select` rather than a selector: epoll refuses descriptors that
                 # are not pollable (a redirected regular file or /dev/null), and

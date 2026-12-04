@@ -8,6 +8,17 @@ from typing import Protocol, runtime_checkable
 import numpy as np
 
 
+def rms(samples: np.ndarray) -> float:
+    """Root mean square of one block of audio; 0.0 for an empty block.
+
+    The one measure the energy engine, the placeholder segmenter and the worker's
+    capture endpointing share, so they cannot drift apart.
+    """
+    if samples.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
+
+
 @dataclass(frozen=True, slots=True)
 class Detection:
     """One accepted wake-word detection.
@@ -36,6 +47,14 @@ class Detector(Protocol):
     """
 
     name: str
+
+    def reset(self) -> None:
+        """Forget any in-progress engine state so the next segment starts clean.
+
+        The segmenter owns segment boundaries and calls this after each segment;
+        an engine that latches on a detection stays silent for every later
+        utterance if the boundary is never reported.
+        """
 
     def detect(
         self, audio: np.ndarray, *, started_at: float | None = None

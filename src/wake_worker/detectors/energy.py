@@ -12,7 +12,7 @@ import time
 import numpy as np
 
 from ..sources import SAMPLE_RATE
-from .base import Detection
+from .base import Detection, rms
 
 
 class EnergyDetector:
@@ -57,7 +57,7 @@ class EnergyDetector:
     ) -> Detection | None:
         began = time.perf_counter()
         samples = np.asarray(audio, dtype=np.float32)
-        if _rms(samples) <= self._threshold_rms:
+        if rms(samples) <= self._threshold_rms:
             self.reset()
             return None
 
@@ -73,10 +73,3 @@ class EnergyDetector:
             confidence=1.0,
             latency_ms=(time.perf_counter() - since) * 1000.0,
         )
-
-
-def _rms(samples: np.ndarray) -> float:
-    """Root mean square of one block; 0.0 for an empty block."""
-    if samples.size == 0:
-        return 0.0
-    return float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
