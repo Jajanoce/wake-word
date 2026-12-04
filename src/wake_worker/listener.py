@@ -1,10 +1,10 @@
 """Listeners: turn a stream of 32 ms blocks into wake detections (seam v0, S8).
 
 The worker feeds one block per loop iteration while it holds a listening lease
-and acts on the `Detection` a listener returns. `SimpleSegmentListener` is a
-deliberately small placeholder: it segments by block energy so v0 has something
-that ends a segment, and T3 replaces it with the Silero VAD segmenter. It is not
-the final segmenter and is not meant to grow.
+and acts on the `Detection` a listener returns. Two listeners exist:
+`VadListener` (Silero VAD segmentation, T3) is the real path, and
+`SimpleSegmentListener` is the small energy placeholder T2b shipped, still used by
+the worker tests.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 
+from .core.segmenter import VadSegmenter
 from .detectors import Detection, Detector
 from .detectors.base import rms
 
@@ -43,8 +44,9 @@ class SimpleSegmentListener:
     A segment is a run of blocks whose RMS stays above `rms_threshold`. It ends
     when a quieter block arrives or after `max_blocks` loud blocks, and only then
     is the detector called once with the whole segment; runs shorter than
-    `min_blocks` are treated as noise and dropped. T3 replaces this class with a
-    VAD segmenter, so it intentionally carries no tuning beyond these four knobs.
+    `min_blocks` are treated as noise and dropped. `VadListener` supersedes this
+    class on the real path, so it intentionally carries no tuning beyond these
+    four knobs.
     """
 
     def __init__(
@@ -101,3 +103,39 @@ class SimpleSegmentListener:
         # from a clean slate instead of staying latched on this detection.
         self._detector.reset()
         return detection
+
+
+class VadListener:
+    """VAD segmentation in front of a detector: one detection per utterance.
+
+    The worker feeds one 32 ms block per loop iteration. Blocks go to the
+    segmenter, and only when a segment closes is the detector called, once, with
+    the whole segment (pre-roll and post-roll included). `started_at` is
+    `Segment.start_ts`, the time the oldest judged sample became available, so a
+    reported latency is an upper bound that covers the pre-roll as well.
+
+    `reset` clears the open segment, the segmenter's buffer and the detector, so a
+    new lease starts from a clean slate.
+    """
+
+    def __init__(self, segmenter: VadSegmenter, detector: Detector) -> None:
+        self._segmenter = segmenter
+        self._detector = detector
+
+    @property
+    def name(self) -> str:
+        return self._detector.name
+
+    def feed(self, block: np.ndarray, *, now: float) -> Detection | None:
+        segment = self._segmenter.feed(block, now=now)
+        if segment is None:
+            return None
+        detection = self._detector.detect(segment.audio, started_at=segment.start_ts)
+        # Re-arm the engine, exactly as the placeholder listener does: the next
+        # utterance must not inherit this detection's latched state.
+        self._detector.reset()
+        return detection
+
+    def reset(self) -> None:
+        self._segmenter.reset()
+        self._detector.reset()
