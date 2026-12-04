@@ -135,6 +135,44 @@ def test_one_byte_payload_is_framed_and_fails_as_json_not_as_length():
     assert "json" in str(excinfo.value).lower()
 
 
+NON_JSON_CONSTANT_PAYLOADS = [
+    ("nan_in_extra_field", b'{"type":"ping","nonce":1,"extra":NaN}'),
+    ("infinity_in_extra_field", b'{"type":"ping","nonce":1,"extra":Infinity}'),
+    ("negative_infinity_in_extra_field", b'{"type":"ping","nonce":1,"extra":-Infinity}'),
+    ("nan_nested_in_an_array", b'{"type":"quit","extra":[1,{"deep":NaN}]}'),
+    ("infinity_inside_a_known_field", b'{"type":"wake_detected","lease":1,"score":Infinity}'),
+]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [payload for _, payload in NON_JSON_CONSTANT_PAYLOADS],
+    ids=[label for label, _ in NON_JSON_CONSTANT_PAYLOADS],
+)
+def test_non_json_numeric_constants_are_fatal_and_poison_the_decoder(payload):
+    decoder = p.FrameDecoder()
+    with pytest.raises(p.ProtocolError):
+        decoder.feed(frame(payload))
+    # The decoder must stay dead: nothing after a non-JSON constant is trusted.
+    with pytest.raises(p.ProtocolError):
+        decoder.feed(p.encode_frame({"type": "quit"}))
+
+
+def test_deeply_nested_payload_under_the_size_cap_is_fatal_not_a_crash():
+    # NaN/Infinity are not the only way json.loads can fail outside ValueError:
+    # a deeply nested payload that fits under the payload cap exhausts the
+    # interpreter stack, and that must poison the decoder like any other
+    # unparsable frame instead of escaping as RecursionError.
+    depth = 20000  # CPython 3.12.16 raises RecursionError from depth ~9997 on
+    payload = b'{"type":"quit","a":' + b"[" * depth + b"]" * depth + b"}"
+    assert p.MIN_PAYLOAD_SIZE < len(payload) <= p.MAX_PAYLOAD_SIZE
+    decoder = p.FrameDecoder()
+    with pytest.raises(p.ProtocolError):
+        decoder.feed(frame(payload))
+    with pytest.raises(p.ProtocolError):
+        decoder.feed(p.encode_frame({"type": "quit"}))
+
+
 # --- message model: host side --------------------------------------------
 
 

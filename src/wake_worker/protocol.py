@@ -568,13 +568,26 @@ def encode_frame(message: Mapping[str, Any]) -> bytes:
     return struct.pack(">I", len(payload)) + payload
 
 
+def _reject_non_json_constant(token: str) -> Any:
+    """Reject `NaN`, `Infinity` and `-Infinity`: standard JSON has no such tokens.
+
+    `json.loads` accepts them by default, which would let a peer smuggle a
+    non-finite float through a field the message model never inspects.
+    """
+    raise ProtocolError(f"frame payload contains the non-JSON constant {token}")
+
+
 def _decode_payload(payload: bytes) -> dict[str, Any]:
     try:
         text = payload.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ProtocolError(f"frame payload is not valid UTF-8: {exc}") from exc
     try:
-        message = json.loads(text)
+        message = json.loads(text, parse_constant=_reject_non_json_constant)
+    except RecursionError as exc:
+        # Depth, not size, is what fails here: a payload well under the byte cap
+        # can still nest past the interpreter stack and must poison the decoder.
+        raise ProtocolError("frame payload nests too deeply to decode") from exc
     except ValueError as exc:
         raise ProtocolError(f"frame payload is not valid JSON: {exc}") from exc
     if not isinstance(message, dict):
