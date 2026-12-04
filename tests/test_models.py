@@ -74,6 +74,46 @@ def test_pinned_kws_spec_matches_the_legacy_manifest():
     assert len({file.name for file in spec.files}) == len(spec.files)
 
 
+def test_pinned_whisper_specs_match_the_legacy_model_lock():
+    """The lock's `bytes` is exactly model.bin + config + tokenizer + vocabulary."""
+    lock = {
+        models.WHISPER_BASE: {
+            "repo_id": "Systran/faster-whisper-base",
+            "revision": "ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66",
+            "bytes": 147882941,
+            "model_sha256": (
+                "d01c3014881c9c6f3133c182f3d2887eb6ca1c789a7538c5c007196857a0a6a9"
+            ),
+        },
+        models.WHISPER_SMALL: {
+            "repo_id": "Systran/faster-whisper-small",
+            "revision": "536b0662742c02347bc0e980a01041f333bce120",
+            "bytes": 486212372,
+            "model_sha256": (
+                "3e305921506d8872816023e4c273e75d2419fb89b24da97b4fe7bce14170d671"
+            ),
+        },
+    }
+    for spec, expected in lock.items():
+        assert spec.name in models.MODELS
+        assert models.MODELS[spec.name] is spec
+        assert spec.repo_id == expected["repo_id"]
+        assert spec.revision == expected["revision"]
+        files = {file.name: file for file in spec.files}
+        # The legacy lock's byte total is the sum of exactly these four files; the
+        # repository also publishes README.md and .gitattributes, which are not
+        # model files and are therefore not pinned or fetched.
+        assert set(files) == {
+            "config.json",
+            "model.bin",
+            "tokenizer.json",
+            "vocabulary.txt",
+        }
+        assert files["model.bin"].sha256 == expected["model_sha256"]
+        assert sum(file.size for file in spec.files) == expected["bytes"]
+        assert len({file.sha256 for file in spec.files}) == len(spec.files)
+
+
 # --- directory resolution -------------------------------------------------
 
 

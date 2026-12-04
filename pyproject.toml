@@ -10,6 +10,14 @@ dependencies = [
     "sherpa-onnx==2.0.1",
 ]
 
+[project.optional-dependencies]
+# ctranslate2 4.9.2 dlopens libcublas.so.12 from the loader's default paths and
+# references no cuDNN symbol (its 4.9 wheel does not link or open cuDNN). This
+# extra installs the one CUDA runtime wheel inside the venv: no system CUDA, no
+# driver install, no PATH/LD_LIBRARY_PATH change. Load it in-process with
+# `wake_worker.cuda_libs.preload_cuda_libraries()`.
+gpu = ["nvidia-cublas-cu12>=12.9.3.13"]
+
 [dependency-groups]
 dev = ["pytest>=8"]
 

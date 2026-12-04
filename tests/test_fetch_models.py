@@ -124,16 +124,24 @@ def test_download_does_not_overwrite_a_corrupt_local_file(
     assert "encoder.onnx" in str(raised.value)
 
 
-def test_main_downloads_the_named_model(monkeypatch):
+@pytest.mark.parametrize(
+    "name,spec",
+    [
+        pytest.param("kws", models.KWS, id="kws"),
+        pytest.param("whisper-base", models.WHISPER_BASE, id="whisper-base"),
+        pytest.param("whisper-small", models.WHISPER_SMALL, id="whisper-small"),
+    ],
+)
+def test_main_downloads_the_named_model(monkeypatch, name, spec):
     downloaded: list[models.ModelSpec] = []
 
-    def fake_download(spec):
-        downloaded.append(spec)
+    def fake_download(specification):
+        downloaded.append(specification)
 
     monkeypatch.setattr(fetch_models, "download", fake_download)
 
-    assert fetch_models.main(["kws"]) == 0
-    assert downloaded == [models.KWS]
+    assert fetch_models.main([name]) == 0
+    assert downloaded == [spec]
 
 
 def test_main_rejects_an_unknown_model_name():

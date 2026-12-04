@@ -11,6 +11,14 @@ a verification that reports every problem instead of raising on the first one.
 A model is usable only when every listed file exists with the pinned size and
 sha256. Extra files in the cache (download metadata, derived keyword files) are
 ignored; a missing or corrupt pinned file fails closed.
+
+Whisper: `research/whisper-wake/model-lock.json` pins the repository, the full
+revision and the total byte count of each CTranslate2 model, plus the sha256 of
+`model.bin`. That total is exactly `model.bin` + `config.json` +
+`tokenizer.json` + `vocabulary.txt`, so those four files are the pinned model;
+the repository's `README.md` and `.gitattributes` are not fetched. The sha256 of
+the three non-LFS files was observed from that exact pinned revision and checked
+against the repository's git blob object id (sha1) before it was recorded here.
 """
 
 from __future__ import annotations
@@ -91,7 +99,69 @@ KWS: Final = ModelSpec(
     ),
 )
 
-MODELS: Final[dict[str, ModelSpec]] = {KWS.name: KWS}
+WHISPER_BASE: Final = ModelSpec(
+    name="whisper-base",
+    repo_id="Systran/faster-whisper-base",
+    revision="ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66",
+    files=(
+        ModelFile(
+            name="config.json",
+            size=2309,
+            sha256="56a6d8110d311f19c8f0471e562832c7527f146b567275bfca59fcf7c184da9a",
+        ),
+        ModelFile(
+            name="model.bin",
+            size=145217532,
+            sha256="d01c3014881c9c6f3133c182f3d2887eb6ca1c789a7538c5c007196857a0a6a9",
+        ),
+        ModelFile(
+            name="tokenizer.json",
+            size=2203239,
+            sha256="fb7b63191e9bb045082c79fd742a3106a12c99513ab30df4a0d47fa6cb6fd0ab",
+        ),
+        ModelFile(
+            name="vocabulary.txt",
+            size=459861,
+            sha256="34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913",
+        ),
+    ),
+)
+"""`Systran/faster-whisper-base`, MIT; 147 882 941 B is the legacy lock's total."""
+
+WHISPER_SMALL: Final = ModelSpec(
+    name="whisper-small",
+    repo_id="Systran/faster-whisper-small",
+    revision="536b0662742c02347bc0e980a01041f333bce120",
+    files=(
+        ModelFile(
+            name="config.json",
+            size=2370,
+            sha256="b55496ac7940a7ae47d2c01eab40edfd8701feec1229d9cce3b40014383fb828",
+        ),
+        ModelFile(
+            name="model.bin",
+            size=483546902,
+            sha256="3e305921506d8872816023e4c273e75d2419fb89b24da97b4fe7bce14170d671",
+        ),
+        ModelFile(
+            name="tokenizer.json",
+            size=2203239,
+            sha256="fb7b63191e9bb045082c79fd742a3106a12c99513ab30df4a0d47fa6cb6fd0ab",
+        ),
+        ModelFile(
+            name="vocabulary.txt",
+            size=459861,
+            sha256="34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913",
+        ),
+    ),
+)
+"""`Systran/faster-whisper-small`, MIT; 486 212 372 B is the legacy lock's total."""
+
+MODELS: Final[dict[str, ModelSpec]] = {
+    KWS.name: KWS,
+    WHISPER_BASE.name: WHISPER_BASE,
+    WHISPER_SMALL.name: WHISPER_SMALL,
+}
 
 
 def _cache_root() -> Path:
