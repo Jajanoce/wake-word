@@ -25,16 +25,21 @@ Two modes per configuration:
   real `VadListener(VadSegmenter(SileroVad()), detector)` the worker runs. A
   detection is attributed to the end of the block whose `feed` returned it, so the
   reported delay is `end_of_block - (lead_silence + speech)`: audio time, not wall
-  time. It contains the segmenter's silence confirmation; it does **not** contain
-  this engine's inference, because the bench feeds blocks faster than real time.
-  Wall-clock "end of phrase → detection" is therefore the audio-time delay plus the
-  engine inference times in §4. Half the clips (every other one in plan order, 164
-  clips, 78 of them positive) are streamed, not all 328, to keep the run
-  affordable; the subsample is deterministic and rotates through every condition.
+  time. It contains only the segmenter's silence confirmation; the bench feeds
+  blocks faster than real time, so the block itself costs almost nothing. Each hit
+  therefore also records the wall time of the `feed` call that returned it, and its
+  end-of-phrase latency is `audio-time delay + that call`; the median/p95 in §4 are
+  taken over those per-hit values, never as a sum of two percentiles from different
+  populations. Half the clips (every other one in plan order, 164 clips, 78 of them
+  positive) are streamed, not all 328, to keep the run affordable; the subsample is
+  deterministic and rotates through every condition.
 
 The long streams (10 min each) run through the same pipeline and produce the
-false-positive-per-hour numbers. A zero count is reported with the one-sided 95%
-Poisson bound `-ln(0.05)/hours` ≈ 2.996/hours, never as a zero rate.
+false-positive-per-hour numbers. Every stream is reported with the exact one-sided
+95% Poisson upper bound for the events it actually produced — the `lambda` with
+`P(X <= k | lambda) = 0.05`, solved by bisection on the Poisson CDF: 2.996 for
+k = 0, 4.744 for k = 1, 7.754 for k = 3. A zero count is never reported as a zero
+rate, and a nonzero count is never reported with the zero-event bound.
 
 Resources: CPU seconds per audio second from `time.process_time()`, peak RSS from
 `/proc/self/status` `VmHWM` (process-wide, so the CUDA rows include the CUDA
@@ -91,16 +96,19 @@ TPR is the pipeline rate with the engine-only rate in parentheses. FP neg / FP
 noise are pipeline detections on the 80 negative and 6 noise clips of the
 pipeline subset. FP/h comes from the two 10-minute streams.
 
-| engine | device | load ms | 1st call ms | median ms | p95 ms | RTF | pipeline delay median/p95 ms | CPU s/s | RSS MB | GPU MB | TPR | FP neg | FP noise | FP/h neg (95% ≤) | FP/h noise (95% ≤) |
+| engine | device | load ms | 1st call ms | median ms | p95 ms | RTF | wake latency median/p95 ms | CPU s/s | RSS MB | GPU MB | TPR | FP neg | FP noise | FP/h neg (95% ≤) | FP/h noise (95% ≤) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| kws | cpu | 283.6 | 22.6 | 40.02 | 54.72 | 0.0097 | 297.6/325.8 | 0.010 | 250.1 | 0.0 | 0.667 (engine 0.872) | 0/80 | 0/6 | 0.0 (≤17.9) | 0.0 (≤18.0) |
-| whisper-base-cpu | cpu | 215.1 | 261.6 | 218.39 | 232.77 | 0.0540 | 295.6/327.3 | 0.387 | 476.2 | 0.0 | 0.936 (engine 0.962) | 1/80 | 0/6 | 17.9 (≤17.9) | 0.0 (≤18.0) |
-| whisper-base-cuda | cuda | 298.3 | 424.6 | 16.21 | 20.71 | 0.0043 | 296.9/327.0 | 0.060 | 1189.3 | 419.0 | 0.962 (engine 0.962) | 1/80 | 0/6 | 6.0 (≤17.9) | 0.0 (≤18.0) |
-| whisper-small-cpu | cpu | 591.4 | 652.7 | 608.83 | 644.39 | 0.1549 | 296.9/326.7 | 0.782 | 773.3 | 0.0 | 1.000 (engine 1.000) | 0/80 | 0/6 | 0.0 (≤17.9) | 0.0 (≤18.0) |
-| whisper-small-cuda | cuda | 530.8 | 443.5 | 36.59 | 47.65 | 0.0097 | 296.9/326.7 | 0.135 | 1161.6 | 802.0 | 1.000 (engine 1.000) | 0/80 | 0/6 | 0.0 (≤17.9) | 0.0 (≤18.0) |
+| kws | cpu | 283.6 | 22.6 | 40.02 | 54.72 | 0.0097 | 326.9/359.2 | 0.010 | 250.1 | 0.0 | 0.667 (engine 0.872) | 0/80 | 0/6 | 0.0 (≤17.9) | 0.0 (≤18.0) |
+| whisper-base-cpu | cpu | 215.1 | 261.6 | 218.39 | 232.77 | 0.0540 | 510.3/559.1 | 0.387 | 476.2 | 0.0 | 0.936 (engine 0.962) | 1/80 | 0/6 | 17.9 (≤46.3) | 0.0 (≤18.0) |
+| whisper-base-cuda | cuda | 298.3 | 424.6 | 16.21 | 20.71 | 0.0043 | 312.3/345.2 | 0.060 | 1189.3 | 419.0 | 0.962 (engine 0.962) | 1/80 | 0/6 | 6.0 (≤28.3) | 0.0 (≤18.0) |
+| whisper-small-cpu | cpu | 591.4 | 652.7 | 608.83 | 644.39 | 0.1549 | 887.4/948.8 | 0.782 | 773.3 | 0.0 | 1.000 (engine 1.000) | 0/80 | 0/6 | 0.0 (≤17.9) | 0.0 (≤18.0) |
+| whisper-small-cuda | cuda | 530.8 | 443.5 | 36.59 | 47.65 | 0.0097 | 330.2/365.3 | 0.135 | 1161.6 | 802.0 | 1.000 (engine 1.000) | 0/80 | 0/6 | 0.0 (≤17.9) | 0.0 (≤18.0) |
 
 Latency is over 328 engine-mode clips (1298.8 s of audio); TPR over 164 pipeline
-clips (652.7 s). Load time covers model construction only. `kws` RSS is the KWS
+clips (652.7 s). "Wake latency" is the per-hit end-of-phrase latency defined in §1
+(audio-time delay plus the `feed` call that returned the detection), over the hits
+of the pipeline subset (52–78 per configuration, one per detected clip, negative
+hits included). Load time covers model construction only. `kws` RSS is the KWS
 detector alone — the shipped `WAKE_ENGINE=kws` process also loads a Whisper model
 for capture (`engines.build_engine`), so its real footprint is this 250 MB plus the
 configured Whisper model (476 MB base, 773 MB small on CPU).
@@ -146,13 +154,13 @@ recover most of the loss.
 
 ### 4.3 False positives
 
-| engine | clips (engine / pipeline) | negatives fired | negative stream | noise stream |
+| engine | clips (engine / pipeline) | negatives fired | negative stream (603 s) | noise stream (600 s) |
 | --- | --- | --- | --- | --- |
-| kws | 0/160 · 0/80 | none | 0 h⁻¹ (95% ≤ 17.9) | 0 h⁻¹ (95% ≤ 18.0) |
-| whisper-base-cpu | 3/160 · 1/80 | "Me quise ir temprano…" (white 20 dB), "Compré maquillaje…" (white 20 dB), "Compré maquillaje…" (pink 10 dB) | 3 per 603 s = 17.9 h⁻¹ | 0 |
-| whisper-base-cuda | 1/160 · 1/80 | "Me quise ir temprano…" (white 20 dB) | 1 per 603 s = 6.0 h⁻¹ | 0 |
-| whisper-small-cpu | 1/160 · 0/80 | "…me quise ir…" (pink 10 dB) | 0 | 0 |
-| whisper-small-cuda | 0/160 · 0/80 | none | 0 | 0 |
+| kws | 0/160 · 0/80 | none | 0 events: 0 h⁻¹ (95% ≤ 17.9) | 0 events: 0 h⁻¹ (95% ≤ 18.0) |
+| whisper-base-cpu | 3/160 · 1/80 | "Me quise ir temprano…" (white 20 dB), "Compré maquillaje…" (white 20 dB), "Compré maquillaje…" (pink 10 dB) | 3 events: 17.9 h⁻¹ (95% ≤ 46.3) | 0 events (95% ≤ 18.0) |
+| whisper-base-cuda | 1/160 · 1/80 | "Me quise ir temprano…" (white 20 dB) | 1 event: 6.0 h⁻¹ (95% ≤ 28.3) | 0 events (95% ≤ 18.0) |
+| whisper-small-cpu | 1/160 · 0/80 | "…me quise ir…" (pink 10 dB) | 0 events: 0 h⁻¹ (95% ≤ 17.9) | 0 events (95% ≤ 18.0) |
+| whisper-small-cuda | 0/160 · 0/80 | none | 0 events: 0 h⁻¹ (95% ≤ 17.9) | 0 events (95% ≤ 18.0) |
 
 The base false positives are transcription hallucinations of the wake word under
 the hint prompt (`Vocabulario: Makise.`): "Me quise ir" → `"Makise, Irte Enbrano,
@@ -161,11 +169,14 @@ je nuevo para la fiesta."` (0.577) and `"Complé Makise, ya que nuevo para la
 fiesta."` (0.594). small's single one: `"Makise, ir temprano, pero se risa
 tarde."` (0.668). No noise or silence clip fired for any engine.
 
-**How little this is worth:** 20.1 minutes of streams. Zero events in that window
-only bounds the rate at ~9 h⁻¹ pooled (17.9 h⁻¹ per stream); the per-stream numbers
-in the table are upper bounds, not measurements of "no false wakes". The 160
-negative clips add ~10 minutes of speech. Nothing here certifies an acceptable
-false-wake rate for a product; a multi-hour negative run is required (§7).
+**How little this is worth:** 20.1 minutes of streams per configuration, and every
+number in the last two columns is an upper bound, not a measurement of "no false
+wakes". Pooled over both streams: the zero-event configurations (kws, both small
+ones) are bounded at **9.0 h⁻¹**, base CUDA's single event at **14.2 h⁻¹** and base
+CPU's three events at **23.2 h⁻¹** — the observed 17.9 h⁻¹ is not the bound, 46.3
+h⁻¹ is. The 160 negative clips add ~10 minutes of speech. Nothing here certifies an
+acceptable false-wake rate for a product; a multi-hour negative run is required
+(§7).
 
 ## 5. Threshold and keyword line
 
@@ -237,9 +248,10 @@ Reasons, in order of weight:
    NVIDIA wheel ships the same engine with worse latency instead of a worse engine.
 5. The audio-time delay is dominated by the VAD, not by the engine choice: all five
    configurations sit at 296–298 ms median / 326–327 ms p95, because the segmenter
-   needs 320 ms of silence to close. Engine inference adds to the wall-clock
-   latency: +37 ms (small CUDA, no worse than KWS's 40 ms) or +609 ms (small CPU
-   `int8`) per utterance.
+   needs 320 ms of silence to close. Engine inference shows up in the per-hit
+   end-to-end latency: 330/365 ms for small CUDA and 327/359 ms for KWS (no cost),
+   but 887/949 ms for small CPU `int8` and 510/559 ms for base CPU. Small on CUDA is
+   as responsive as the keyword spotter; small on CPU int8 is not.
 
 ### PROPOSED targets (no numbers were set beforehand; for the owner to approve)
 
@@ -249,8 +261,8 @@ Reasons, in order of weight:
 | wake TPR at 20 dB SNR white / 10 dB pink | ≥ 95% / ≥ 90% | small 100% / 100%, base 95.8% / 100%, kws 62.5% / 66.7% |
 | end-to-end loss through the VAD pipeline | ≤ 2 points | small 0, base-cpu 1.3, kws 19.2 |
 | engine inference p95, per utterance | ≤ 60 ms on GPU, ≤ 700 ms on CPU `int8` | small 47.7 GPU / 644.4 CPU; base 20.7 / 232.8 |
-| end of phrase → `wake_detected`, p95 (audio-time delay + inference) | ≤ 450 ms on the reference machine with the GPU | 327 + 48 = 375 ms (small CUDA); 327 + 644 = 971 ms (small CPU `int8`) |
-| false wakes, accepted evidence | ≥ 8 h of negative audio with 0 events (95% ≤ 0.37 h⁻¹) before accepting ≤ 0.5 h⁻¹ | 0.33 h, 95% ≤ 9.0 h⁻¹ — not enough |
+| end of phrase → `wake_detected`, p95 (per hit) | ≤ 450 ms with the GPU, ≤ 1000 ms on CPU `int8` | small CUDA 365, base CUDA 345, kws 359; base CPU 559, small CPU 949 |
+| false wakes, accepted evidence | ≥ 8 h of negative audio with 0 events (95% ≤ 0.37 h⁻¹) before accepting ≤ 0.5 h⁻¹ | 0.33 h: 95% ≤ 9.0 h⁻¹ (small, kws), ≤ 23.2 h⁻¹ (base CPU) — not enough |
 | peak RSS | ≤ 1.5 GB with the GPU present, ≤ 900 MB on CPU only | 1162 MB GPU, 773 MB CPU (small) |
 | CPU per audio second (pipeline) | ≤ 1.0 | 0.771 (small CPU `int8`) |
 
@@ -274,8 +286,9 @@ Reasons, in order of weight:
   is fully offline and no lease/handoff logic was exercised.
 - **Sustained GPU behaviour**: each CUDA run is seconds long. Thermal throttling,
   concurrent VRAM users and multi-hour stability are untested.
-- **The false-wake rate**: 20 minutes of negative audio bounds it only at ~9 h⁻¹
-  pooled. A multi-hour negative run (and a real-room one) is required before any
+- **The false-wake rate**: 20 minutes of negative audio bounds it only at 9.0 h⁻¹
+  pooled when nothing fired, and at 23.2 h⁻¹ for the configuration that fired three
+  times. A multi-hour negative run (and a real-room one) is required before any
   false-wake target can be accepted.
 
 Nothing above replaces P-A12: a real microphone, the owner's voice, real rooms and
@@ -301,6 +314,13 @@ done
 PYTHONPATH=src uv run python -m wake_worker.bench report \
   --runs /mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/bench/run1
 ```
+
+`python -m wake_worker.bench run ... --only pipeline` re-measures just the pipeline
+phase of an existing result file and keeps its stored engine, stream and sweep data
+(the per-hit latency figures in §4 were added that way, 2 min 43 s for all five
+configurations). `run` and `report` refuse a corpus whose cached arrays no longer
+match their manifest (sample count or sha256) and a results directory with no JSON
+instead of printing an empty table.
 
 Observed wall time on the reference machine: corpus 86 s; kws 5 min 24 s (the
 21-instance sweep is most of it); whisper-base-cuda 17 s; whisper-small-cuda 31 s;

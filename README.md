@@ -247,16 +247,19 @@ PYTHONPATH=src uv run python -m wake_worker.bench report \
 Each `run` measures the detector alone (load time, first call, median/p95 inference
 latency, real-time factor, CPU seconds per audio second, peak RSS, GPU memory) and
 then streams the same clips in 512-sample blocks through the real
-`VadListener(VadSegmenter(SileroVad()), detector)`, where it reports detection and
+`VadListener(VadSegmenter(SileroVad()), detector)`, where it reports the detection,
 the audio-time delay from the end of the phrase to the end of the block that
-produced it (VAD silence confirmation only; add the engine inference for wall-clock
-latency). `--pipeline-every N` subsamples the pipeline pass (default 2), `--limit`
-caps the clip count, and `--no-streams` / `--no-sweep` skip the long streams and the
-threshold sweep. An explicit CUDA configuration never falls back: one that cannot
-start is written with its exact error and the command exits 1, so the remaining
-configurations can still run. Corpus and results directories outside
-`.build-cache` are refused, so nothing lands in `/tmp`, the worktree or the home
-directory.
+produced it, and that hit's end-to-end latency (the same delay plus the wall time of
+the `feed` call that returned it). `--pipeline-every N` subsamples the pipeline pass
+(default 2), `--limit` caps the clip count, `--no-streams` / `--no-sweep` skip the
+long streams and the threshold sweep, and `--only pipeline` re-measures just the
+pipeline phase of an existing result file without touching its stored engine,
+stream and sweep data. An explicit CUDA configuration never falls back: one that
+cannot start is written with its exact error and the command exits 1, so the
+remaining configurations can still run. Corpus and results directories outside
+`.build-cache` are refused (including a destination symlink), the corpus is checked
+against its manifest (sample count and sha256 per array) before any inference, and
+`report` refuses an empty results directory instead of printing an empty table.
 
 The measured comparison, the recommendation and the proposed targets are in
 [`RESULTS.md`](RESULTS.md). The corpus has one synthetic speaker; it cannot prove
