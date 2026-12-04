@@ -223,6 +223,7 @@ def pipeline_pass(
     attributed to the end of that block, so the reported delay is
     `end_of_block - (lead silence + speech)`: the algorithmic cost of the VAD
     segmenter (silence confirmation plus post-roll) plus this engine's inference.
+    Like `audio_s`, the row carries seconds; `metrics.delay_summary` renders ms.
     """
     rows = []
     for clip, audio in items:
@@ -243,8 +244,8 @@ def pipeline_pass(
                 "label": clip.label,
                 "condition": clip.condition,
                 "hit": fired_at is not None,
-                "delay_ms": (
-                    None if fired_at is None else (fired_at - clip.speech_end_s) * 1000.0
+                "delay_s": (
+                    None if fired_at is None else fired_at - clip.speech_end_s
                 ),
                 "detections": detections,
                 "audio_s": audio.size / SAMPLE_RATE,
@@ -359,7 +360,7 @@ def measure(
         **_phase(before, sum(row["audio_s"] for row in pipeline_rows)),
         "clips": len(pipeline_rows),
         "delay_ms": metrics.delay_summary(
-            row["delay_ms"] for row in pipeline_rows if row["delay_ms"] is not None
+            row["delay_s"] for row in pipeline_rows if row["delay_s"] is not None
         ),
         "summary": metrics.summarize(pipeline_rows),
         "rows": pipeline_rows,

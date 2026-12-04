@@ -133,7 +133,7 @@ def test_pipeline_delay_runs_from_the_end_of_the_phrase_to_the_end_of_the_block(
     assert row["id"] == item.id
     assert row["hit"] is True
     # 40 blocks x 32 ms = 1.28 s of audio time; the phrase ends at 1.0 s.
-    assert row["delay_ms"] == pytest.approx(280.0)
+    assert row["delay_s"] == pytest.approx(0.28)
     assert row["audio_s"] == pytest.approx(2.0)
 
 
@@ -144,8 +144,20 @@ def test_pipeline_reports_a_miss_and_resets_between_clips():
     found = run.pipeline_pass(listener, items)
 
     assert found[0]["hit"] is False
-    assert found[0]["delay_ms"] is None
+    assert found[0]["delay_s"] is None
     assert listener.calls > 0
+
+
+def test_pipeline_rows_expose_seconds_and_the_summary_milliseconds():
+    # Same units contract as `audio_s` in the same row: the row is seconds and the
+    # summary is milliseconds. A row in milliseconds would come out 1000x too big.
+    item = clip(speech_s=0.6, lead_s=0.4)
+    rows = run.pipeline_pass(ScriptedListener(at=40), [(item, np.zeros(32000, np.float32))])
+
+    summary = metrics.delay_summary(row["delay_s"] for row in rows if row["delay_s"] is not None)
+
+    assert summary["median_ms"] == pytest.approx(280.0)
+    assert summary["median_ms"] == pytest.approx(rows[0]["delay_s"] * 1000.0)
 
 
 # --- CLI and paths --------------------------------------------------------
