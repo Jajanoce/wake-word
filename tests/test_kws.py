@@ -260,3 +260,60 @@ def test_real_vad_and_kws_detect_each_utterance_and_rearm():
         assert detection.word == "Makise"
         assert detection.latency_ms > 0.0
     assert listener.name == "kws"
+
+
+# --- tail padding on the real pipeline ------------------------------------
+
+
+PADDING_TEXTS = (
+    "Makise",
+    "Makise.",
+    "Necesito que vengas ahora, Makise.",
+    "Pon música tranquila, Makise.",
+)
+PADDING_RATES = (0.85, 1.0, 1.2)
+"""Three rates of four phrase-final positives: 12 clips, seconds to run."""
+
+
+def count_end_of_phrase_detections(pad_ms: int) -> int:
+    """How many of the 12 quick clips the real VAD + KWS pipeline detects."""
+    listener = VadListener(
+        VadSegmenter(SileroVad()), KwsDetector(MODEL_DIR), tail_pad_ms=pad_ms
+    )
+    hits = 0
+    for text in PADDING_TEXTS:
+        for scale in PADDING_RATES:
+            audio = np.concatenate(
+                [
+                    np.zeros(int(0.5 * SAMPLE_RATE), dtype=np.float32),
+                    speech.utterance(text, length_scale=scale),
+                    np.zeros(SAMPLE_RATE, dtype=np.float32),
+                ]
+            )
+            detected = False
+            for block in blocks(audio):
+                if listener.feed(block, now=time.perf_counter()) is not None:
+                    detected = True
+                    break
+            listener.reset()
+            hits += int(detected)
+    return hits
+
+
+@requires_model
+@pytest.mark.skipif(
+    speech.unavailable_reason() is not None, reason=speech.unavailable_reason() or ""
+)
+def test_tail_padding_recovers_end_of_phrase_detections():
+    # T6 measured 15/67 KWS positives lost through the VAD because the segment
+    # ends before the streaming spotter completes a decode chunk. The padding is
+    # judged only against the detector, never the capture path.
+    without = count_end_of_phrase_detections(0)
+    with_pad = count_end_of_phrase_detections(400)
+    print(
+        f"KWS end-of-phrase positives: unpadded {without}/12, "
+        f"padded {with_pad}/12"
+    )
+
+    assert without < 12, "the quick clips no longer reproduce the loss"
+    assert with_pad > without, "padding did not recover any positive"

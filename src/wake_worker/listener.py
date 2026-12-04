@@ -4,7 +4,9 @@ The worker feeds one block per loop iteration while it holds a listening lease
 and acts on the `Detection` a listener returns. Two listeners exist:
 `VadListener` (Silero VAD segmentation, T3) is the real path, and
 `SimpleSegmentListener` is the small energy placeholder T2b shipped, still used by
-the worker tests.
+the worker tests. `VadListener` also keeps the unpadded audio of the segment that
+produced its last detection, so `capture` can hand that utterance to the ASR
+without opening a second recording (T7).
 """
 
 from __future__ import annotations
@@ -36,6 +38,13 @@ class Listener(Protocol):
 
     def reset(self) -> None:
         """Drop the current segment without reporting anything."""
+
+    def take_pending_segment(self) -> np.ndarray | None:
+        """The audio behind the last Detection, once; None when there is none.
+
+        `capture` uses it for the wake-utterance handoff. Reading it clears it;
+        `reset` and every new lease also discard it.
+        """
 
 
 class SimpleSegmentListener:
@@ -90,6 +99,10 @@ class SimpleSegmentListener:
         self._blocks.clear()
         self._started_at = None
 
+    def take_pending_segment(self) -> np.ndarray | None:
+        """The placeholder performs no handoff: it never keeps wake audio."""
+        return None
+
     def _flush(self) -> Detection | None:
         blocks, self._blocks = self._blocks, []
         started_at, self._started_at = self._started_at, None
@@ -114,13 +127,35 @@ class VadListener:
     `Segment.start_ts`, the time the oldest judged sample became available, so a
     reported latency is an upper bound that covers the pre-roll as well.
 
-    `reset` clears the open segment, the segmenter's buffer and the detector, so a
-    new lease starts from a clean slate.
+    The detector receives the segment plus `tail_pad_ms` of digital silence
+    (default 400 ms). The streaming KWS spotter only emits a keyword when its
+    decode chunk completes, and a VAD segment can end 0.22-0.32 s after the
+    phrase (T6/L11); the pad never reaches the capture path. `tail_pad_ms=0`
+    restores the pre-T7 detector input exactly.
+
+    When the detector returns a Detection, the unpadded segment is kept until
+    `take_pending_segment()` reads it (or `reset`/a new lease discards it), so
+    the worker's `capture` can transcribe the already-heard instruction.
+
+    `reset` clears the open segment, the segmenter's buffer, the detector and the
+    pending segment, so a new lease starts from a clean slate.
     """
 
-    def __init__(self, segmenter: VadSegmenter, detector: Detector) -> None:
+    def __init__(
+        self,
+        segmenter: VadSegmenter,
+        detector: Detector,
+        *,
+        tail_pad_ms: int = 400,
+    ) -> None:
+        if tail_pad_ms < 0:
+            raise ValueError(f"tail_pad_ms must be >= 0, got {tail_pad_ms}")
         self._segmenter = segmenter
         self._detector = detector
+        self._tail_pad_samples = int(
+            round(segmenter.config.sample_rate * tail_pad_ms / 1000.0)
+        )
+        self._pending: np.ndarray | None = None
 
     @property
     def name(self) -> str:
@@ -130,12 +165,24 @@ class VadListener:
         segment = self._segmenter.feed(block, now=now)
         if segment is None:
             return None
-        detection = self._detector.detect(segment.audio, started_at=segment.start_ts)
+        audio = segment.audio
+        if self._tail_pad_samples:
+            audio = np.concatenate(
+                (audio, np.zeros(self._tail_pad_samples, dtype=np.float32))
+            )
+        detection = self._detector.detect(audio, started_at=segment.start_ts)
         # Re-arm the engine, exactly as the placeholder listener does: the next
         # utterance must not inherit this detection's latched state.
         self._detector.reset()
+        if detection is not None:
+            self._pending = segment.audio.copy()
         return detection
 
+    def take_pending_segment(self) -> np.ndarray | None:
+        segment, self._pending = self._pending, None
+        return segment
+
     def reset(self) -> None:
+        self._pending = None
         self._segmenter.reset()
         self._detector.reset()

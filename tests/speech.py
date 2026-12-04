@@ -48,9 +48,13 @@ def available() -> bool:
     return unavailable_reason() is None
 
 
-def utterance(text: str = UTTERANCE) -> np.ndarray:
-    """A 16 kHz mono float32 rendering of `text`, generated once and cached."""
-    path = _cache_path(text)
+def utterance(text: str = UTTERANCE, *, length_scale: float = 1.0) -> np.ndarray:
+    """A 16 kHz mono float32 rendering of `text`, generated once and cached.
+
+    `length_scale` is Piper's speaking-rate knob (0.85 faster, 1.2 slower). The
+    cache key includes it; the default reuses the existing cache entries.
+    """
+    path = _cache_path(text, length_scale)
     if path.is_file():
         try:
             cached = np.load(path, allow_pickle=False)
@@ -58,14 +62,19 @@ def utterance(text: str = UTTERANCE) -> np.ndarray:
             cached = None  # a truncated cache file: synthesize again below
         if cached is not None and cached.size > 0:
             return np.asarray(cached, dtype=np.float32)
-    samples = _synthesize(text)
+    samples = _synthesize(text, length_scale)
     CORPUS.mkdir(parents=True, exist_ok=True)
     np.save(path, samples)
     return samples
 
 
-def _cache_path(text: str) -> Path:
-    key = hashlib.sha256(f"{VOICE.name}\x00{text}".encode()).hexdigest()[:16]
+def _cache_path(text: str, length_scale: float) -> Path:
+    material = (
+        f"{VOICE.name}\x00{text}"
+        if length_scale == 1.0
+        else f"{VOICE.name}\x00{length_scale}\x00{text}"
+    )
+    key = hashlib.sha256(material.encode()).hexdigest()[:16]
     return CORPUS / f"piper-{key}-16k.npy"
 
 
@@ -78,12 +87,15 @@ def _voice_rate() -> int:
         return DEFAULT_VOICE_RATE
 
 
-def _synthesize(text: str) -> np.ndarray:
+def _synthesize(text: str, length_scale: float = 1.0) -> np.ndarray:
     reason = unavailable_reason()
     if reason is not None:
         raise RuntimeError(reason)
+    arguments = [str(PIPER), "-m", str(VOICE), "--output-raw"]
+    if length_scale != 1.0:
+        arguments += ["--length-scale", str(length_scale)]
     piper = subprocess.run(  # noqa: S603 - fixed local binary, no shell
-        [str(PIPER), "-m", str(VOICE), "--output-raw"],
+        arguments,
         input=text.encode("utf-8"),
         capture_output=True,
         check=True,
