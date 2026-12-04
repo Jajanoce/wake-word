@@ -87,7 +87,7 @@ is optional inside a valid file:
 | `device` | `auto`, `cpu`, `cuda` | `"auto"` | `auto` tries CUDA `float16` and falls back to CPU `int8` |
 | `handoff` | JSON boolean | `true` | reuse the detected wake segment for `capture` (T7) |
 | `dev_wav_path` | string | `""` | developer-only WAV source instead of a microphone; absolute or relative to the cwd |
-| `models_dir` | string | `""` | models root; absolute or relative to the cwd; empty means `<cwd>/models` |
+| `models_dir` | string | `""` | models root; absolute or relative to the cwd; empty means `<cwd>/models` when it exists, else the project cache |
 
 `models_dir` is this worker's addition to the supervisor's list of settings: the
 seam's launch environment carries no `HF_HOME`, so the host has to be able to say
@@ -115,7 +115,7 @@ They apply only when `settings.json` is absent or invalid:
 | `WAKE_PHRASE` | S6 wake phrase; defaults to `Makise`. It reaches both real engines, and each derives its hint prompt from it (`Vocabulario: Makise.`). The energy placeholder ignores it. |
 | `WAKE_DEV_WAV` | Developer-only audio: a 16 kHz mono 16-bit WAV replayed block by block through `WavFileSource`. Unset means there is no microphone backend yet, so a `lease_granted` is answered with `error{E_AUDIO_DEVICE}`. |
 | `WAKE_HANDOFF` | `on` (default) or `off`: answer `capture` from the VAD segment that produced the wake (one-breath «Makise, abre la ventana») instead of recording a second utterance. Note the file uses a JSON boolean, the variable `on`/`off`. See [Wake-utterance handoff](#wake-utterance-handoff-t7). |
-| `WAKE_MODELS_DIR` | models root; defaults to the `models` sibling of `HF_HOME` when that is set, else `<cwd>/models`. |
+| `WAKE_MODELS_DIR` | models root; defaults to the `models` sibling of `HF_HOME` when that is set, else `<cwd>/models` when that directory exists, else the project cache `.build-cache/wake/models`. |
 
 ### Empty environment
 
@@ -123,7 +123,8 @@ The host launches the process with an **empty** environment (`env_clear()`: no
 `PATH`, no `HOME`), `argv` = the entry only, and cwd = the package data
 directory (spec Addendum A.3). Nothing the worker needs comes from a variable:
 the settings file is relative to the cwd, every configured path is absolute or
-cwd-relative, and the models root defaults to `<cwd>/models`. `HOME`, `PATH`,
+cwd-relative, and the models root is `<cwd>/models` when the host created that
+directory, else the project cache the standalone worker always used. `HOME`, `PATH`,
 `HF_HOME`, `TMPDIR` and the `XDG_*` variables are never required. The tests
 spawn the interpreter with `env={}` (a `-I -c` bootstrap supplies the module
 path, so not even `PYTHONPATH` is used), drive the real frame codec, and check
@@ -227,7 +228,9 @@ PYTHONPATH=src uv run python -m wake_worker.fetch_models kws
 
 The seven pinned files land under the resolved models root: `WAKE_MODELS_DIR` if
 set, else the `models` sibling of `HF_HOME` (with `env.sh`,
-`.../.build-cache/wake/models`), else `<cwd>/models`. The worker does not rely on
+`.../.build-cache/wake/models`), else `<cwd>/models` when that directory exists,
+else that same project cache: an older standalone launch keeps finding what it
+already verified. The worker does not rely on
 the CLI's choice: it reads its own `models_dir` setting (absolute, or relative to
 its cwd). A model that already verifies is left untouched; no existing file is ever
 overwritten; every download is checked against the pin and the command reports

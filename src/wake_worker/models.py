@@ -15,9 +15,11 @@ ignored; a missing or corrupt pinned file fails closed.
 The models root is an explicit input (ODD T8a): the worker passes
 `settings.json`'s `models_dir` resolved against its cwd. With no setting,
 `WAKE_MODELS_DIR` (the developer fallback) and then `HF_HOME`'s sibling still
-apply, and the final default is `<cwd>/models`. Nothing here needs `HOME`,
-`PATH`, `TMPDIR` or any `XDG_*` variable: every path is absolute or relative to
-the given cwd, which is why the worker starts under an empty environment.
+apply; the host's `<cwd>/models` is used only when that directory exists, else a
+standalone launch keeps the project cache default it had before 8d1b457. Nothing
+here needs `HOME`, `PATH`, `TMPDIR` or any `XDG_*` variable: every path is
+absolute or relative to the given cwd, which is why the worker starts under an
+empty environment.
 
 Whisper: `research/whisper-wake/model-lock.json` pins the repository, the full
 revision and the total byte count of each CTranslate2 model, plus the sha256 of
@@ -38,7 +40,7 @@ from pathlib import Path
 from typing import Final
 
 PROJECT_CACHE: Final = Path(__file__).resolve().parents[5] / ".build-cache" / "wake"
-"""The project's SSD cache root; the bench keeps its corpus there."""
+"""The project's SSD cache root: the standalone models fallback, the bench corpus."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,11 +180,12 @@ def resolve_root(
     environ: Mapping[str, str] | None = None,
     cwd: str | Path | None = None,
 ) -> Path:
-    """The models root: the explicit setting, `WAKE_MODELS_DIR`, `HF_HOME`, cwd.
+    """The models root: the setting, `WAKE_MODELS_DIR`, `HF_HOME`, cwd, cache.
 
     A relative value resolves against `cwd` (the worker's data directory), never
-    against an environment variable: an empty environment still resolves to
-    `<cwd>/models`.
+    against an environment variable. Without a setting or a variable, an existing
+    `<cwd>/models` wins; otherwise the root is the project cache default every
+    launch had before 8d1b457, so a standalone worker keeps its verified models.
     """
     source = os.environ if environ is None else environ
     base = Path.cwd() if cwd is None else Path(cwd)
@@ -193,7 +196,8 @@ def resolve_root(
     hf_home = source.get("HF_HOME")
     if hf_home:
         return Path(hf_home).expanduser().parent / "models"
-    return base / "models"
+    local = base / "models"
+    return local if local.is_dir() else PROJECT_CACHE / "models"
 
 
 def model_dir(spec: ModelSpec, root: str | Path | None = None) -> Path:

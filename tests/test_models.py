@@ -233,8 +233,15 @@ def test_ensure_downloads_once_and_then_returns_the_directory(tmp_path, monkeypa
 # --- an explicit models root (the settings file, T8a) ---------------------
 
 
-def test_resolve_root_defaults_to_models_in_the_cwd_without_an_environment():
-    assert models.resolve_root(environ={}, cwd="/wake/data") == Path("/wake/data/models")
+def test_resolve_root_uses_models_in_the_cwd_when_that_directory_exists(tmp_path):
+    (tmp_path / "models").mkdir()
+
+    assert models.resolve_root(environ={}, cwd=tmp_path) == tmp_path / "models"
+
+
+def test_resolve_root_keeps_the_standalone_cache_without_a_cwd_models_dir(tmp_path):
+    # R4-001: a standalone launch with no cwd models dir keeps the old root.
+    assert models.resolve_root(environ={}, cwd=tmp_path) == models.PROJECT_CACHE / "models"
 
 
 def test_resolve_root_resolves_a_relative_setting_against_the_cwd(tmp_path):

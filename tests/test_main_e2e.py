@@ -254,6 +254,9 @@ KWS_PROBLEMS = models.verify(models.KWS)
 BASE_PROBLEMS = models.verify(models.WHISPER_BASE)
 SMALL_PROBLEMS = models.verify(models.WHISPER_SMALL)
 SPEECH_REASON = speech.unavailable_reason()
+STANDALONE_MODELS: Final = models.PROJECT_CACHE / "models"
+"""The pre-8d1b457 root a standalone launch falls back to (R4-001)."""
+STANDALONE_PROBLEMS = models.verify(models.WHISPER_SMALL, STANDALONE_MODELS)
 
 
 def drive_wake_then_capture(
@@ -615,6 +618,34 @@ def test_the_settings_file_alone_runs_whisper_small_with_an_empty_environment(tm
     assert sorted(path.name for path in data_dir.iterdir()) == before
 
 
+@pytest.mark.skipif(bool(STANDALONE_PROBLEMS), reason="; ".join(STANDALONE_PROBLEMS))
+def test_a_settings_less_launch_still_finds_the_standalone_cache_models(tmp_path):
+    """R4-001: a standalone launch with no cwd `models` still reaches `ready`.
+
+    No settings file and no `models` directory: the root is the project cache.
+    """
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    assert models.resolve_root(environ={}, cwd=data_dir) == STANDALONE_MODELS
+
+    process = spawn_without_environment(data_dir)
+    try:
+        host = ChildHost(process)
+        host.send(p.make_hello(session_token=TOKEN, generation=1))
+        ready = host.read()
+        assert ready["type"] == "ready"
+        assert host.read() == p.make_status(state="paused")
+        host.send(p.make_quit())
+        assert host.read() == p.make_status(state="stopped")
+        assert process.wait(timeout=TIMEOUT * 2) == 0
+    finally:
+        stderr = finish(process)
+
+    assert b"settings:" in stderr and b"not found" in stderr
+    assert b"engine=whisper models=whisper-small" in stderr
+    assert b"Traceback" not in stderr
+
+
 def test_a_missing_model_setting_fails_closed_with_an_empty_environment(tmp_path):
     data_dir = tmp_path / "data"
     empty_models = tmp_path / "empty-models"
@@ -632,7 +663,7 @@ def test_a_missing_model_setting_fails_closed_with_an_empty_environment(tmp_path
 
 def test_an_invalid_settings_file_uses_the_defaults_with_an_empty_environment(tmp_path):
     data_dir = tmp_path / "data"
-    data_dir.mkdir()
+    (data_dir / "models").mkdir(parents=True)
     (data_dir / SETTINGS).write_text('{"schemaVersion": 9}', encoding="utf-8")
 
     process = run_without_environment(data_dir)
@@ -647,7 +678,7 @@ def test_an_invalid_settings_file_uses_the_defaults_with_an_empty_environment(tm
 
 def test_a_missing_settings_file_uses_the_defaults_with_an_empty_environment(tmp_path):
     data_dir = tmp_path / "data"
-    data_dir.mkdir()
+    (data_dir / "models").mkdir(parents=True)
 
     process = run_without_environment(data_dir)
 
