@@ -1,0 +1,17 @@
+[project]
+name = "wake-worker"
+version = "0.1.0"
+description = "Standalone wake-word detector worker for Utsuwa (Linux), spoken to over a stdout pipe seam."
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv]
+# Not built or installed as a wheel yet: no build backend is downloaded in T1.
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
