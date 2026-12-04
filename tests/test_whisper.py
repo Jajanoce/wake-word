@@ -1,0 +1,456 @@
+"""Behavior tests for the Whisper wake engine and capture transcriber (S5/S6).
+
+Unit tests never load a model: `WhisperEngine` takes an injected `model_factory`
+and `WhisperDetector` takes an injected engine, so decoding options, the device
+fallback, the confidence mapping and the phrase match are pinned without CUDA.
+The real-model tests run against the pinned CTranslate2 models in the project
+cache and the local Piper voice; each skips with the exact missing reason.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+import os
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import speech
+from wake_worker import models
+from wake_worker.core.matcher import normalize
+from wake_worker.detectors import (
+    Detection,
+    Detector,
+    WhisperDetector,
+    WhisperEngine,
+    WhisperTranscriber,
+)
+from wake_worker.detectors.whisper import (
+    PROMPT_TEMPLATE,
+    SILENCE_RMS,
+    WhisperStartupError,
+    transcript_and_confidence,
+)
+from wake_worker.sources import SAMPLE_RATE
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def no_preload() -> list[Path]:
+    return []
+
+
+@dataclasses.dataclass
+class FakeSegment:
+    text: str
+    avg_logprob: float = -0.1
+
+
+class FakeModel:
+    """The slice of `faster_whisper.WhisperModel` the engine uses."""
+
+    def __init__(
+        self,
+        device: str,
+        compute_type: str,
+        *,
+        text: str = " hola",
+        avg_logprob: float = -0.1,
+    ) -> None:
+        self.model = types.SimpleNamespace(device=device, compute_type=compute_type)
+        self.calls: list[dict] = []
+        self._text = text
+        self._avg_logprob = avg_logprob
+
+    def transcribe(self, audio, **kwargs):
+        self.calls.append(kwargs)
+        return iter([FakeSegment(self._text, self._avg_logprob)]), types.SimpleNamespace()
+
+
+class FakeEngine:
+    """A transcript source shaped like `WhisperEngine`, with no model at all."""
+
+    actual_device = "cpu"
+    actual_compute_type = "int8"
+
+    def __init__(self, text: str = "", confidence: float = 0.8) -> None:
+        self.text = text
+        self.confidence = confidence
+        self.prompts: list[str | None] = []
+        self.audio: list[np.ndarray] = []
+
+    def transcribe(self, audio, *, initial_prompt=None):
+        self.audio.append(np.asarray(audio))
+        self.prompts.append(initial_prompt)
+        return self.text, self.confidence
+
+
+def make_engine(factory, **kwargs) -> WhisperEngine:
+    return WhisperEngine(
+        "unused-model-dir",
+        model_factory=factory,
+        preload_libraries=no_preload,
+        **kwargs,
+    )
+
+
+def loud(seconds: float = 1.0) -> np.ndarray:
+    positions = np.arange(int(seconds * SAMPLE_RATE), dtype=np.float32) / SAMPLE_RATE
+    return (0.1 * np.sin(2.0 * np.pi * 200.0 * positions)).astype(np.float32)
+
+
+# --- confidence mapping ---------------------------------------------------
+
+
+def test_confidence_is_the_geometric_mean_token_probability():
+    text, confidence = transcript_and_confidence(
+        [FakeSegment(" hola", -0.1), FakeSegment(" Makise", -0.3)]
+    )
+
+    assert text == "hola Makise"
+    assert confidence == pytest.approx(math.exp(-0.2))
+    assert 0.0 < confidence <= 1.0
+
+
+@pytest.mark.parametrize(
+    "segments",
+    [
+        pytest.param([], id="no-segments"),
+        pytest.param([FakeSegment("  ", -0.2)], id="blank-text"),
+    ],
+)
+def test_no_transcript_means_zero_confidence(segments):
+    assert transcript_and_confidence(segments) == ("", 0.0)
+
+
+@pytest.mark.parametrize(
+    "logprob", [pytest.param(float("-inf"), id="minus-infinity"), pytest.param(float("nan"), id="nan")]
+)
+def test_non_finite_logprob_keeps_the_text_but_zeroes_the_confidence(logprob):
+    assert transcript_and_confidence([FakeSegment(" x", logprob)]) == ("x", 0.0)
+
+
+def test_positive_logprob_is_clamped_to_one():
+    _, confidence = transcript_and_confidence([FakeSegment(" x", 0.4)])
+    assert confidence == 1.0
+
+
+# --- engine configuration and fallback ------------------------------------
+
+
+def test_auto_prefers_cuda_then_falls_back_to_cpu_int8():
+    attempts: list[tuple[str, str]] = []
+
+    def factory(model_dir, device, compute_type):
+        attempts.append((device, compute_type))
+        if device == "cuda":
+            raise RuntimeError("CUDA driver version is insufficient")
+        return FakeModel(device, compute_type)
+
+    engine = make_engine(factory, device="auto")
+
+    assert attempts == [("cuda", "float16"), ("cpu", "int8")]
+    assert (engine.actual_device, engine.actual_compute_type) == ("cpu", "int8")
+    assert "CUDA driver" in str(engine.load_error)
+
+
+def test_an_explicit_cuda_device_never_falls_back():
+    attempts: list[str] = []
+
+    def factory(model_dir, device, compute_type):
+        attempts.append(device)
+        raise RuntimeError("CUDA driver version is insufficient")
+
+    with pytest.raises(WhisperStartupError, match="cuda"):
+        make_engine(factory, device="cuda")
+
+    assert attempts == ["cuda"]
+
+
+def test_an_explicit_cpu_device_does_not_try_cuda():
+    attempts: list[str] = []
+
+    def factory(model_dir, device, compute_type):
+        attempts.append(device)
+        return FakeModel(device, compute_type)
+
+    engine = make_engine(factory, device="cpu", compute_type="float32")
+
+    assert attempts == ["cpu"]
+    assert (engine.actual_device, engine.actual_compute_type) == ("cpu", "float32")
+
+
+@pytest.mark.parametrize("device", ["tpu", "CUDA", ""])
+def test_an_unknown_device_is_rejected(device):
+    with pytest.raises(ValueError, match="device"):
+        make_engine(lambda *args: FakeModel("cpu", "int8"), device=device)
+
+
+def test_wrong_device_after_loading_is_a_startup_error():
+    def factory(model_dir, device, compute_type):
+        return FakeModel(device="cpu", compute_type="int8")
+
+    with pytest.raises(WhisperStartupError):
+        make_engine(factory, device="cuda")
+
+
+# --- decoding and silence -------------------------------------------------
+
+
+def test_engine_transcribes_greedily_with_the_callers_prompt():
+    model = FakeModel("cpu", "int8", text=" Makise", avg_logprob=-0.2)
+    engine = make_engine(lambda *args: model, device="cpu")
+
+    text, confidence = engine.transcribe(
+        loud(), initial_prompt=PROMPT_TEMPLATE.format(phrase="Makise")
+    )
+
+    assert text == "Makise"
+    assert confidence == pytest.approx(math.exp(-0.2))
+    options = model.calls[0]
+    assert options["beam_size"] == 1
+    assert options["temperature"] == 0.0
+    assert options["language"] == "es"
+    assert options["initial_prompt"] == "Vocabulario: Makise."
+    assert options["condition_on_previous_text"] is False
+    assert options["vad_filter"] is False
+
+
+@pytest.mark.parametrize(
+    "audio",
+    [
+        pytest.param(np.zeros(0, dtype=np.float32), id="empty"),
+        pytest.param(np.zeros(SAMPLE_RATE, dtype=np.float32), id="silence"),
+        pytest.param(
+            np.full(SAMPLE_RATE, SILENCE_RMS / 2.0, dtype=np.float32), id="near-silent"
+        ),
+    ],
+)
+def test_near_silent_audio_never_reaches_the_model(audio):
+    model = FakeModel("cpu", "int8")
+    engine = make_engine(lambda *args: model, device="cpu")
+
+    assert engine.transcribe(audio) == ("", 0.0)
+    assert model.calls == []
+
+
+# --- detector -------------------------------------------------------------
+
+
+def test_detector_exposes_the_seam_and_matches_case_and_accents():
+    engine = FakeEngine(" Hola, MÁKISE, ¿me escuchas?", confidence=0.75)
+    detector = WhisperDetector("unused-model-dir", engine=engine)
+
+    detection = detector.detect(loud(), started_at=0.0)
+
+    assert isinstance(detector, Detector)
+    assert detector.name == "whisper"
+    assert isinstance(detection, Detection)
+    assert detection.word == "Makise"
+    assert detection.text == " Hola, MÁKISE, ¿me escuchas?"
+    assert detection.confidence == 0.75
+    assert detection.latency_ms >= 0.0
+    assert engine.prompts == ["Vocabulario: Makise."]
+
+
+def test_detector_ignores_a_transcript_without_the_phrase():
+    detector = WhisperDetector("unused-model-dir", engine=FakeEngine("hola, ¿me escuchas?"))
+    assert detector.detect(loud()) is None
+
+
+def test_detector_uses_the_configured_phrase_and_its_derived_prompt():
+    engine = FakeEngine("despierta ya, por favor")
+    detector = WhisperDetector("unused-model-dir", phrase="despierta", engine=engine)
+
+    detection = detector.detect(loud())
+
+    assert detection is not None
+    assert detection.word == "despierta"
+    assert engine.prompts == ["Vocabulario: despierta."]
+
+
+def test_detector_reset_is_harmless_and_keeps_the_engine():
+    engine = FakeEngine("Makise")
+    detector = WhisperDetector("unused-model-dir", engine=engine)
+    detector.reset()
+    assert detector.detect(loud()) is not None
+
+
+# --- transcriber ----------------------------------------------------------
+
+
+def test_transcriber_shares_the_detectors_engine():
+    engine = FakeEngine("abre la ventana", confidence=0.6)
+    detector = WhisperDetector("unused-model-dir", engine=engine)
+    transcriber = WhisperTranscriber(detector.engine)
+
+    assert transcriber.engine is detector.engine
+    text, confidence = transcriber.transcribe(loud())
+
+    assert (text, confidence) == ("abre la ventana", 0.6)
+    assert len(engine.audio) == 1
+
+
+def test_transcriber_forwards_its_prompt():
+    engine = FakeEngine("hola Makise")
+    transcriber = WhisperTranscriber(engine, prompt="Vocabulario: Makise.")
+
+    transcriber.transcribe(loud())
+
+    assert engine.prompts == ["Vocabulario: Makise."]
+
+
+# --- lazy import ----------------------------------------------------------
+
+
+def test_importing_detectors_does_not_import_the_whisper_stack():
+    code = (
+        "import sys, wake_worker.detectors; "
+        "assert 'faster_whisper' not in sys.modules, 'faster_whisper imported eagerly'; "
+        "assert 'ctranslate2' not in sys.modules, 'ctranslate2 imported eagerly'"
+    )
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(ROOT / "src")
+    subprocess.run(  # noqa: S603 - fixed interpreter, no shell
+        [sys.executable, "-c", code],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+
+
+# --- real models ----------------------------------------------------------
+
+
+def model_problems(spec: models.ModelSpec) -> list[str]:
+    return models.verify(spec)
+
+
+BASE_PROBLEMS = model_problems(models.WHISPER_BASE)
+SMALL_PROBLEMS = model_problems(models.WHISPER_SMALL)
+SPEECH_REASON = speech.unavailable_reason()
+
+
+@pytest.mark.skipif(bool(BASE_PROBLEMS), reason="; ".join(BASE_PROBLEMS))
+@pytest.mark.skipif(SPEECH_REASON is not None, reason=SPEECH_REASON or "")
+def test_real_whisper_base_detects_the_spoken_phrase_on_cpu():
+    detector = WhisperDetector(
+        models.model_dir(models.WHISPER_BASE), device="cpu", compute_type="int8"
+    )
+    assert detector.actual_device == "cpu"
+    # CTranslate2 resolves "int8" for Whisper to "int8_float32"; the worker
+    # reports what was really loaded instead of the requested alias.
+    assert detector.actual_compute_type is not None
+    assert detector.actual_compute_type.startswith("int8")
+
+    detection = detector.detect(speech.utterance())
+
+    assert detection is not None, "the spoken phrase was not detected"
+    print(
+        f"whisper-base cpu: text={detection.text!r} "
+        f"score={detection.confidence:.3f} latency_ms={detection.latency_ms:.1f}"
+    )
+    assert detection.word == "Makise"
+    assert "makise" in normalize(detection.text)
+    assert 0.0 < detection.confidence <= 1.0
+
+
+@pytest.mark.skipif(bool(SMALL_PROBLEMS), reason="; ".join(SMALL_PROBLEMS))
+@pytest.mark.skipif(SPEECH_REASON is not None, reason=SPEECH_REASON or "")
+def test_real_whisper_small_detects_the_spoken_phrase_on_cpu():
+    detector = WhisperDetector(
+        models.model_dir(models.WHISPER_SMALL), device="cpu", compute_type="int8"
+    )
+
+    detection = detector.detect(speech.utterance())
+
+    assert detection is not None, "the spoken phrase was not detected"
+    print(
+        f"whisper-small cpu: text={detection.text!r} "
+        f"score={detection.confidence:.3f} latency_ms={detection.latency_ms:.1f}"
+    )
+    assert detection.word == "Makise"
+
+
+@pytest.mark.skipif(bool(BASE_PROBLEMS), reason="; ".join(BASE_PROBLEMS))
+@pytest.mark.skipif(SPEECH_REASON is not None, reason=SPEECH_REASON or "")
+@pytest.mark.parametrize(
+    "audio,label",
+    [
+        pytest.param(
+            "hola, ¿me escuchas?",
+            "speech without the phrase",
+            id="other-speech",
+        ),
+        pytest.param(None, "silence", id="silence"),
+        pytest.param("noise", "low noise", id="low-noise"),
+    ],
+)
+def test_real_whisper_base_negatives_do_not_fire(audio, label):
+    detector = WhisperDetector(models.model_dir(models.WHISPER_BASE), device="cpu")
+    if audio is None:
+        samples = np.zeros(SAMPLE_RATE, dtype=np.float32)
+    elif audio == "noise":
+        samples = np.random.default_rng(7).normal(0.0, 0.01, SAMPLE_RATE).astype(
+            np.float32
+        )
+    else:
+        samples = speech.utterance(audio)
+
+    detection = detector.detect(samples)
+
+    print(f"whisper-base cpu negative ({label}): detections={int(detection is not None)}")
+    assert detection is None
+
+
+@pytest.mark.skipif(bool(BASE_PROBLEMS), reason="; ".join(BASE_PROBLEMS))
+@pytest.mark.skipif(SPEECH_REASON is not None, reason=SPEECH_REASON or "")
+def test_real_transcriber_returns_the_phrase_from_the_shared_engine():
+    detector = WhisperDetector(models.model_dir(models.WHISPER_BASE), device="cpu")
+    transcriber = WhisperTranscriber(
+        detector.engine, prompt=f"Vocabulario: {detector.phrase}."
+    )
+
+    text, confidence = transcriber.transcribe(speech.utterance())
+
+    print(f"whisper-base transcriber: text={text!r} confidence={confidence:.3f}")
+    assert transcriber.engine is detector.engine
+    assert "makise" in normalize(text)
+    assert 0.0 < confidence <= 1.0
+
+
+CUDA_REASON = None
+if not (Path("/dev/nvidia0").exists() or Path("/proc/driver/nvidia/version").exists()):
+    CUDA_REASON = "no NVIDIA kernel driver on this machine"
+
+
+@pytest.mark.skipif(CUDA_REASON is not None, reason=CUDA_REASON or "")
+@pytest.mark.skipif(bool(BASE_PROBLEMS), reason="; ".join(BASE_PROBLEMS))
+@pytest.mark.skipif(SPEECH_REASON is not None, reason=SPEECH_REASON or "")
+def test_real_whisper_cuda_if_ctranslate2_can_use_the_gpu():
+    try:
+        engine = WhisperEngine(
+            models.model_dir(models.WHISPER_BASE), device="cuda", compute_type="float16"
+        )
+    except WhisperStartupError as exc:
+        pytest.skip(f"ctranslate2 4.9.2 cannot use CUDA here: {exc}")
+
+    assert engine.actual_device == "cuda"
+    assert engine.actual_compute_type == "float16"
+    detector = WhisperDetector("unused", engine=engine)
+
+    first = detector.detect(speech.utterance())
+    second = detector.detect(speech.utterance())
+
+    assert first is not None and second is not None
+    print(
+        f"whisper-base cuda/float16: "
+        f"first_latency_ms={first.latency_ms:.1f} "
+        f"steady_latency_ms={second.latency_ms:.1f} score={second.confidence:.3f}"
+    )
