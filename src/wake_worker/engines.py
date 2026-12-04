@@ -1,6 +1,7 @@
-"""Engine wiring from environment settings to a listener and a transcriber (S3/S5).
+"""Engine wiring from a settings file or the environment to a listener (S3/S5).
 
-Settings arrive through environment variables only, never argv:
+Settings arrive from `settings.json` in the worker's cwd (the host's file, see
+`wake_worker.settings`), else from these environment variables, never argv:
 
 | variable | values | default |
 |---|---|---|
@@ -10,6 +11,7 @@ Settings arrive through environment variables only, never argv:
 | `WAKE_PHRASE` | any phrase with a word character | `Makise` |
 | `WAKE_DEV_WAV` | a 16 kHz mono 16-bit WAV path | unset |
 | `WAKE_HANDOFF` | `on`, `off` | `on` |
+| `WAKE_MODELS_DIR` | the models root | `<cwd>/models` |
 
 The defaults are the D-W2 measurement's recommendation (RESULTS.md §6): in that
 corpus whisper-small is the only configuration with no false positive anywhere
@@ -72,7 +74,7 @@ class EngineConfigError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class EngineSettings:
-    """Everything `build_engine` needs, read once from the environment."""
+    """Everything `build_engine` needs, read once from the file or environment."""
 
     engine: str = "whisper"
     whisper_model: str = "small"
@@ -81,6 +83,12 @@ class EngineSettings:
     dev_wav: str | None = None
     handoff: bool = True
     """T7: reuse the detected wake segment for capture instead of recording."""
+    models_dir: str = ""
+    """T8a: the pinned models root; empty keeps `WAKE_MODELS_DIR` and the default.
+
+    Resolved by `models.resolve_root` against the worker's cwd: an absolute path
+    or a path relative to the data directory, never an environment requirement.
+    """
 
     @classmethod
     def from_environment(
@@ -125,10 +133,10 @@ class Engine:
     models_used: tuple[str, ...] = field(default_factory=tuple)
 
 
-def _ensure(spec: models.ModelSpec) -> Path:
-    """The verified model directory, or a launch-time config error."""
+def _ensure(spec: models.ModelSpec, root: Path) -> Path:
+    """The verified model directory under `root`, or a launch-time config error."""
     try:
-        return models.ensure(spec)
+        return models.ensure(spec, root)
     except models.ModelNotAvailable as exc:
         raise EngineConfigError(
             f"{exc}; fetch it with "
@@ -144,9 +152,9 @@ def _vad_listener(detector: Detector) -> Callable[[], Listener]:
 
 
 def _whisper_engine(
-    settings: EngineSettings, spec: models.ModelSpec
+    settings: EngineSettings, spec: models.ModelSpec, root: Path
 ) -> tuple[Path, WhisperEngine]:
-    model_dir = _ensure(spec)
+    model_dir = _ensure(spec, root)
     return model_dir, WhisperEngine(
         model_dir,
         device=settings.device,
@@ -172,9 +180,10 @@ def build_engine(settings: EngineSettings) -> Engine:
         return Engine(name="energy", listener_factory=build_placeholder)
 
     whisper_spec = WHISPER_SPECS[settings.whisper_model]
+    root = models.resolve_root(settings.models_dir)
     if settings.engine == "kws":
-        detector = KwsDetector(_ensure(models.KWS), phrase=settings.phrase)
-        _, whisper_engine = _whisper_engine(settings, whisper_spec)
+        detector = KwsDetector(_ensure(models.KWS, root), phrase=settings.phrase)
+        _, whisper_engine = _whisper_engine(settings, whisper_spec, root)
         transcriber = WhisperTranscriber(
             whisper_engine,
             prompt=PROMPT_TEMPLATE.format(phrase=settings.phrase),
@@ -186,7 +195,7 @@ def build_engine(settings: EngineSettings) -> Engine:
             models_used=(models.KWS.name, whisper_spec.name),
         )
 
-    whisper_dir, whisper_engine = _whisper_engine(settings, whisper_spec)
+    whisper_dir, whisper_engine = _whisper_engine(settings, whisper_spec, root)
     detector = WhisperDetector(
         whisper_dir, phrase=settings.phrase, engine=whisper_engine
     )

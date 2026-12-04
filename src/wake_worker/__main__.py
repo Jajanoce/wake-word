@@ -2,8 +2,9 @@
 
 stdout belongs to the protocol from the first statement: `claim_stdout_for_protocol`
 takes the pipe before anything else, so logging and stray library writes land on
-stderr. Settings arrive through environment variables only; argv is never read for
-behavior.
+stderr. Settings arrive from `settings.json` in the cwd (the host's file) and,
+when that file is missing or invalid, from the `WAKE_*` developer environment;
+argv is never read for behavior.
 
 Engine selection happens before the handshake. A bad setting or a model that is
 missing or does not verify is a launch failure: one `error` line on stderr and
@@ -20,6 +21,7 @@ from collections.abc import Callable, Mapping
 from typing import Final
 
 from .engines import EngineConfigError, EngineSettings, build_engine
+from .settings import load_settings
 from .sources import FrameSource, SourceError, WavFileSource
 from .transport import StdioTransport, claim_stdout_for_protocol
 from .worker import Worker, WorkerConfig
@@ -32,12 +34,16 @@ EXIT_BAD_ENGINE_CONFIG: Final = 4
 LOG_FORMAT: Final = "wake_worker %(levelname)s %(name)s: %(message)s"
 
 
-def config_from_environment(environ: Mapping[str, str] | None = None) -> WorkerConfig:
-    """Build the worker config from the environment; `WAKE_PHRASE` is S6's setting."""
-    settings = EngineSettings.from_environment(environ)
+def config_from_settings(settings: EngineSettings) -> WorkerConfig:
+    """The worker-side settings that come from the same mod setting document."""
     return dataclasses.replace(
         WorkerConfig(), phrase=settings.phrase, handoff_enabled=settings.handoff
     )
+
+
+def config_from_environment(environ: Mapping[str, str] | None = None) -> WorkerConfig:
+    """Build the worker config from the environment; `WAKE_PHRASE` is S6's setting."""
+    return config_from_settings(EngineSettings.from_environment(environ))
 
 
 def make_source_factory(dev_wav: str | None) -> Callable[[str], FrameSource]:
@@ -57,15 +63,13 @@ def main() -> int:
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format=LOG_FORMAT)
     transport = StdioTransport(0, protocol_fd)
     try:
-        settings = EngineSettings.from_environment()
+        settings = load_settings()
         engine = build_engine(settings)
     except EngineConfigError as exc:
         log.error("engine configuration failed: %s", exc)
         transport.close()
         return EXIT_BAD_ENGINE_CONFIG
-    config = dataclasses.replace(
-        WorkerConfig(), phrase=settings.phrase, handoff_enabled=settings.handoff
-    )
+    config = config_from_settings(settings)
     log.info(
         "starting engine=%s models=%s phrase=%r dev_wav=%r handoff=%s",
         engine.name,

@@ -76,10 +76,12 @@ class FakeWhisperTranscriber:
 def fake_stack(monkeypatch):
     """Replace every heavy constructor; `models.ensure` returns a fake path."""
     ensured: list[models.ModelSpec] = []
+    roots: list[Path] = []
     kws_instances: list[FakeDetector] = []
 
-    def ensure(spec):
+    def ensure(spec, root=None):
         ensured.append(spec)
+        roots.append(root)
         return Path("/fake") / spec.name
 
     def kws_detector(model_dir, phrase="Makise"):
@@ -97,7 +99,7 @@ def fake_stack(monkeypatch):
     monkeypatch.setattr(engines, "SileroVad", lambda: "vad")
     monkeypatch.setattr(engines, "VadSegmenter", lambda vad: ("segmenter", vad))
     monkeypatch.setattr(engines, "VadListener", FakeListener)
-    return {"ensured": ensured, "kws": kws_instances}
+    return {"ensured": ensured, "roots": roots, "kws": kws_instances}
 
 
 # --- settings -------------------------------------------------------------
@@ -229,7 +231,7 @@ def test_the_empty_environment_builds_whisper_small_on_auto(fake_stack):
 def test_a_missing_or_corrupt_model_is_a_launch_config_error(
     monkeypatch, engine_name, missing
 ):
-    def ensure(spec):
+    def ensure(spec, root=None):
         raise models.ModelNotAvailable(
             f"{spec.name} model is not usable in /models/{spec.name}: missing"
         )
@@ -241,6 +243,12 @@ def test_a_missing_or_corrupt_model_is_a_launch_config_error(
 
     assert missing.name in str(raised.value)
     assert "fetch_models" in str(raised.value)
+
+
+def test_the_models_dir_setting_reaches_ensure(fake_stack, tmp_path):
+    build_engine(EngineSettings(engine="whisper", models_dir=str(tmp_path)))
+
+    assert fake_stack["roots"] == [tmp_path]
 
 
 def test_energy_keeps_the_test_placeholder_and_needs_no_model(monkeypatch):

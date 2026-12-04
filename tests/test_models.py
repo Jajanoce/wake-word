@@ -228,3 +228,55 @@ def test_ensure_downloads_once_and_then_returns_the_directory(tmp_path, monkeypa
     assert directory == tmp_path / "fake"
     assert calls == [spec]
     assert models.verify(spec) == []
+
+
+# --- an explicit models root (the settings file, T8a) ---------------------
+
+
+def test_resolve_root_defaults_to_models_in_the_cwd_without_an_environment():
+    assert models.resolve_root(environ={}, cwd="/wake/data") == Path("/wake/data/models")
+
+
+def test_resolve_root_resolves_a_relative_setting_against_the_cwd(tmp_path):
+    assert models.resolve_root("shared/models", environ={}, cwd=tmp_path) == (
+        tmp_path / "shared" / "models"
+    )
+
+
+def test_resolve_root_honours_an_absolute_setting(tmp_path):
+    override = str(tmp_path / "elsewhere")
+
+    assert models.resolve_root(tmp_path / "models", environ={"WAKE_MODELS_DIR": override}) == (
+        tmp_path / "models"
+    )
+
+
+def test_resolve_root_keeps_wake_models_dir_as_the_developer_fallback(tmp_path):
+    assert models.resolve_root(
+        "", environ={"WAKE_MODELS_DIR": str(tmp_path)}, cwd="/data"
+    ) == tmp_path
+    assert models.resolve_root("", environ={"WAKE_MODELS_DIR": "m"}, cwd="/data") == Path(
+        "/data/m"
+    )
+
+
+def test_resolve_root_keeps_the_hf_home_default():
+    assert models.resolve_root("", environ={"HF_HOME": "/cache/wake/hf"}, cwd="/data") == (
+        Path("/cache/wake/models")
+    )
+
+
+def test_model_dir_takes_an_explicit_root(tmp_path):
+    spec, _ = make_spec()
+
+    assert models.model_dir(spec, tmp_path) == tmp_path / "fake"
+
+
+def test_verify_and_ensure_take_an_explicit_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    monkeypatch.delenv("WAKE_MODELS_DIR", raising=False)
+    spec, data = make_spec()
+    write_model(tmp_path / "cache", data)
+
+    assert models.verify(spec, tmp_path / "cache") == []
+    assert models.ensure(spec, tmp_path / "cache") == tmp_path / "cache" / "fake"

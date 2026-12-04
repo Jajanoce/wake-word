@@ -12,6 +12,13 @@ A model is usable only when every listed file exists with the pinned size and
 sha256. Extra files in the cache (download metadata, derived keyword files) are
 ignored; a missing or corrupt pinned file fails closed.
 
+The models root is an explicit input (ODD T8a): the worker passes
+`settings.json`'s `models_dir` resolved against its cwd. With no setting,
+`WAKE_MODELS_DIR` (the developer fallback) and then `HF_HOME`'s sibling still
+apply, and the final default is `<cwd>/models`. Nothing here needs `HOME`,
+`PATH`, `TMPDIR` or any `XDG_*` variable: every path is absolute or relative to
+the given cwd, which is why the worker starts under an empty environment.
+
 Whisper: `research/whisper-wake/model-lock.json` pins the repository, the full
 revision and the total byte count of each CTranslate2 model, plus the sha256 of
 `model.bin`. That total is exactly `model.bin` + `config.json` +
@@ -25,12 +32,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
 PROJECT_CACHE: Final = Path(__file__).resolve().parents[5] / ".build-cache" / "wake"
-"""Fallback cache root when `HF_HOME` is unset: `<project>/.build-cache/wake`."""
+"""The project's SSD cache root; the bench keeps its corpus there."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,19 +172,33 @@ MODELS: Final[dict[str, ModelSpec]] = {
 }
 
 
-def _cache_root() -> Path:
-    """The models root: the `models` sibling of `HF_HOME`, or the project cache."""
-    hf_home = os.environ.get("HF_HOME")
+def resolve_root(
+    models_dir: str | Path | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    cwd: str | Path | None = None,
+) -> Path:
+    """The models root: the explicit setting, `WAKE_MODELS_DIR`, `HF_HOME`, cwd.
+
+    A relative value resolves against `cwd` (the worker's data directory), never
+    against an environment variable: an empty environment still resolves to
+    `<cwd>/models`.
+    """
+    source = os.environ if environ is None else environ
+    base = Path.cwd() if cwd is None else Path(cwd)
+    value = str(models_dir or source.get("WAKE_MODELS_DIR") or "")
+    if value:
+        path = Path(value).expanduser()
+        return path if path.is_absolute() else base / path
+    hf_home = source.get("HF_HOME")
     if hf_home:
         return Path(hf_home).expanduser().parent / "models"
-    return PROJECT_CACHE / "models"
+    return base / "models"
 
 
-def model_dir(spec: ModelSpec) -> Path:
-    """Where `spec` lives; `WAKE_MODELS_DIR` replaces the models root for tests."""
-    override = os.environ.get("WAKE_MODELS_DIR")
-    root = Path(override).expanduser() if override else _cache_root()
-    return root / spec.name
+def model_dir(spec: ModelSpec, root: str | Path | None = None) -> Path:
+    """Where `spec` lives under `root`, or under the resolved models root."""
+    return resolve_root(root) / spec.name
 
 
 def _sha256(path: Path) -> str:
@@ -201,9 +223,9 @@ def file_problem(file: ModelFile, directory: Path) -> str | None:
     return None
 
 
-def verify(spec: ModelSpec) -> list[str]:
+def verify(spec: ModelSpec, root: str | Path | None = None) -> list[str]:
     """Every problem that makes `spec` unusable; an empty list means verified."""
-    directory = model_dir(spec)
+    directory = model_dir(spec, root)
     problems: list[str] = []
     for file in spec.files:
         problem = file_problem(file, directory)
@@ -212,22 +234,26 @@ def verify(spec: ModelSpec) -> list[str]:
     return problems
 
 
-def ensure(spec: ModelSpec, download: bool = False) -> Path:
+def ensure(
+    spec: ModelSpec, root: str | Path | None = None, download: bool = False
+) -> Path:
     """Return the model directory, or raise unless the model verifies.
 
     `download=True` delegates to `fetch_models.download` (the only network path)
     and verifies again afterwards. Verification always decides usability: a
-    download that leaves a wrong file still fails closed.
+    download that leaves a wrong file still fails closed. The download writes
+    into `resolve_root(None)` (the CLI's root), so an explicit `root` describes
+    an already-fetched tree.
     """
-    problems = verify(spec)
+    problems = verify(spec, root)
     if problems and download:
         from .fetch_models import download as download_model
 
         download_model(spec)
-        problems = verify(spec)
+        problems = verify(spec, root)
     if problems:
         raise ModelNotAvailable(
-            f"{spec.name} model is not usable in {model_dir(spec)}: "
+            f"{spec.name} model is not usable in {model_dir(spec, root)}: "
             + "; ".join(problems)
         )
-    return model_dir(spec)
+    return model_dir(spec, root)
