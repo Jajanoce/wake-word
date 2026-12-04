@@ -6,6 +6,8 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "faster-whisper>=1.2.1",
     "numpy>=2.5.5",
+    "sentencepiece==0.2.2",
+    "sherpa-onnx==2.0.1",
 ]
 
 [dependency-groups]

@@ -14,7 +14,7 @@ and that license.
 Code reused from `/mnt/Datos-2TB/AI/Tools/utsuwa-wake-v2/` (the owner's project,
 AGPL-3.0, with no per-file license headers). That checkout is read-only: nothing of
 it is modified or executed there. T1 and T2 copied no legacy code; T3 vendored the
-reusable core below.
+reusable core and T4 the KWS manifest/engine below.
 
 | Legacy source (path:lines) | Copied into | What changed |
 |---|---|---|
@@ -24,6 +24,8 @@ reusable core below.
 | `research/whisper-wake/scripts/wake_core.py:179-194` (`Segment`) | `src/wake_worker/core/segmenter.py` (`Segment`) | Frozen dataclass with only `audio`, `start_ts`, `end_ts`; the sample indices, index counter and wall-clock fields of the legacy record are gone (timestamps are monotonic and derived from the injected `now`). |
 | `research/whisper-wake/scripts/wake_core.py:199-346` (`VadSegmenter`) | `src/wake_worker/core/segmenter.py` (`VadSegmenter`) | One 512-sample block per `feed` yields at most one `Segment` (the legacy took arbitrary chunks, buffered a remainder and returned lists); `now` is injected per block instead of read from `time.perf_counter`; `stats`, `flush()`, `speech_start_s` and the 200 ms `min_segment_samples` guard are not vendored; the ring is rebuilt on `reset()`. The hysteresis, `min_speech_ms`, `min_silence_ms`, pre/post-roll and max-length rules are unchanged. |
 | `research/whisper-wake/scripts/common.py:169-211` (`WAKE_VARIANTS`, `normalize_text`, `_word_re`, `detect_makise`) | `src/wake_worker/core/matcher.py` (`normalize`, `PhraseMatcher`, `Match`, `DEFAULT_PHRASE`, `DEFAULT_ALIASES`) | The phrase is per instance instead of a module-level constant and the import-time `MATCHER = common.detect_makise` binding is gone (S6); the variant list becomes `DEFAULT_PHRASE = "Makise"` plus `DEFAULT_ALIASES = ("maquise",)`; punctuation is replaced by spaces before matching; matching returns whole-word offsets into the normalized text instead of a list of canonical variants. |
+| `research/makise-kws/model-manifest.json` (whole file) and `fetch_model.py:1-22` | `src/wake_worker/models.py`, `src/wake_worker/fetch_models.py` | The repository, full revision, file names and sha256 values are facts copied from that manifest; each size was observed from the Hugging Face object metadata before the first fetch. The `urllib` download loop is replaced by `huggingface_hub`, and the new registry adds `ModelSpec`/`ModelFile`, an `HF_HOME`-derived cache, fail-closed size+sha256 verification and a no-overwrite policy. |
+| `research/makise-kws/probe.py:30-93` (`Detector`), `makise.keywords.txt`, `makise-observed.keywords.txt`, `DIAGNOSIS.md:1-30` | `src/wake_worker/detectors/kws.py` | Engine construction, CPU/one-thread settings, threshold 0.25/boost 1.0 and reset-after-hit are kept; `feed` becomes one block per `detect`, the event list becomes `Detection`, `sherpa_onnx` is imported only on construction, unsupported phrases raise `UnsupportedPhraseError`, and the default phrase uses the observed acoustic line (`▁ma qui se @Makise`) because the literal legacy line produced no activations. |
 | `research/wake_v2/session.py:56-128` (`load_segmenter`, `InstructionCapture`) | reference only | Read for the wiring and the `InstructionCapture` endpointing idea; not copied (T5 owns capture/transcription). |
 
 ## Third-party runtime dependencies
@@ -38,6 +40,9 @@ faster-whisper`, `*.dist-info/METADATA`), not from upstream web pages.
 | onnxruntime | 1.32.0 | MIT — `METADATA` `License: MIT License` and the OSI MIT classifier (no license file inside the wheel) | ONNX runtime that executes the Silero VAD |
 | av | 19.0.2 | BSD-3-Clause — `METADATA` `License-Expression: BSD-3-Clause`, `licenses/LICENSE.txt` | audio decoding for faster-whisper |
 | huggingface_hub | 2.6.0 | Apache-2.0 — `METADATA` `License: Apache-2.0`, `licenses/LICENSE` | model download/cache client |
+| sherpa-onnx | 2.0.1 | Apache-2.0 — `METADATA` `License: Apache licensed, as found in the LICENSE file`, `License-File: LICENSE` | streaming keyword-spotter runtime, CPU provider |
+| sherpa-onnx-core | 2.0.1 | Apache-2.0 — `METADATA` `License: Apache-2.0` (native runtime pulled in by `sherpa-onnx`) | ONNX runtime bindings for the keyword spotter |
+| sentencepiece | 0.2.2 | Apache-2.0 — `METADATA` `License-Expression: Apache-2.0` (no license file inside the wheel) | BPE tokenization for keyword lines |
 | tokenizers | 0.23.3 | Apache-2.0 — `METADATA` classifier `License :: OSI Approved :: Apache Software License` (no `License`/`License-Expression` field, no license file inside the wheel) | Whisper tokenizer |
 | numpy | 2.5.5 | BSD-3-Clause — `METADATA` license files | arrays everywhere |
 
@@ -61,10 +66,44 @@ confirmed with its upstream before that happens.
 
 ## Third-party models and weights
 
-No third-party model or weight is committed to this repository. Models stay in the
-untracked HF cache (`HF_HOME` inside the project `.build-cache`) and are fetched only
-with the owner's approval. The Silero VAD asset is not downloaded separately: it
-arrives inside the `faster-whisper` wheel.
+No third-party model or weight is committed to this repository. The Silero VAD
+asset is not downloaded separately: it arrives inside the `faster-whisper` wheel.
+The KWS weights are fetched explicitly into the untracked model cache and are never
+copied into the worktree.
+
+### KWS weights `jguerrisi/sherpa-onnx-kws-zipformer-es-3M-2026-08-08`
+
+Pinned at revision `b55eae785857eba4af1e24b200104354be23a975`; the seven files and
+their sizes/sha256 are in `src/wake_worker/models.py` (seven files, 14 497 362 bytes
+in total). The local fetch verified all seven hashes.
+
+The legacy lab's caveat (`research/makise-kws/README.md:60`): *"The repository
+declares an Apache-2.0 label, but its card qualifies it with training-data/Piper-voice
+attribution obligations. A standalone LICENSE and the referenced
+`MODEL_DESCRIPTION.md` and `TEST_RESULTS.md` are absent from the published inventory.
+Training recipe, voice provenance and the author's reported accuracy are therefore
+not independently verified. Do not redistribute/bundle the weights before clarifying
+these obligations."* Its results note (`RESULTS.md:46`): *"Training provenance and
+redistribution conditions require clarification: model card references reports not
+present in the repository and qualifies its Apache-2.0 label with data/voice
+obligations."*
+
+Observed in the pinned repository's own `README.md` (a pinned file; no standalone
+LICENSE is in the inventory):
+
+- front matter: `license: apache-2.0`;
+- training data: "Multilingual LibriSpeech (MLS) Spanish, 300 h, plus Piper-TTS
+  keyword augmentation";
+- "Code/recipe: icefall & sherpa-onnx (Apache-2.0). Training data: MLS (CC BY 4.0,
+  derived from LibriVox) and MUSAN; keyword audio synthesized with Piper voices.
+  **Verify the license of each specific Piper voice and confirm attribution
+  requirements before redistribution.** `license:` above is a suggested default —
+  adjust to match your data/voice obligations."
+
+**No redistribution**: the weights stay in the local cache, are never committed, and
+are never bundled with the mod. The repository's `MODEL_DESCRIPTION.md`,
+`TEST_RESULTS.md`, diagrams and int8 exports were not downloaded (they are outside
+the pinned file list).
 
 ## Planned third-party components
 
@@ -73,8 +112,6 @@ installed package metadata or the model card before the dependency or model land
 
 | Component | Role | License | Status |
 |---|---|---|---|
-| sherpa-onnx | streaming KWS runtime | Apache-2.0 | planned, to be confirmed when added |
-| KWS weights `jguerrisi/sherpa-onnx-kws-zipformer-es-3M-2026-08-08` | Spanish streaming KWS model | Apache-2.0 | planned; carries its dataset and Piper-voice attribution; **no redistribution** (downloaded locally, never committed) |
 | `Systran/faster-whisper-base` | ASR weights | MIT | planned; local cache only |
 | `Systran/faster-whisper-small` | ASR weights | MIT | planned; local cache only |
 | Piper voice `es_MX-claude-high` | synthetic speech for the tests and the bench corpus | to be confirmed when added | planned; local file only, never committed |

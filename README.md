@@ -41,14 +41,65 @@ v0 limitations, all deliberate:
 
 - Transcription runs synchronously inside the single loop, so a slow ASR engine
 delays `ping` for the length of one inference. A later task threads it.
-- The wake engine is the energy placeholder (`EnergyDetector` plus
-`SimpleSegmentListener`); it detects a loud segment, not the phrase. T3 added the
-VAD segmenter and `VadListener` to `src/wake_worker/core/`; the process still
-wires the placeholder until T4/T5 add the KWS and Whisper engines.
+- The wake engine wired into the process is still the energy placeholder
+(`EnergyDetector` plus `SimpleSegmentListener`); it detects a loud segment, not
+the phrase. T3 added the VAD segmenter and `VadListener`, and T4 added the real
+`KwsDetector`, but the process is not wired to them yet; T5 connects the engines
+to the worker.
 - Capture endpointing uses a fixed block-RMS threshold
 (`worker.CAPTURE_SILENCE_RMS`), not a VAD.
 - When the developer WAV runs out, the stream stays open but is no longer read;
 the worker keeps answering host messages and a `capture` is discarded.
+
+## Wake engines
+
+`src/wake_worker/detectors/` holds the `Detector` seam and its implementations.
+`EnergyDetector` is the test-only placeholder. `KwsDetector` is the real engine:
+a sherpa-onnx streaming zipformer keyword spotter, CPU only, one inference thread.
+
+### KWS model fetch
+
+The checkpoint is pinned by repository and full revision in
+`src/wake_worker/models.py`; every listed file also has its size and sha256. The
+fetch is explicit and is the only network path in the worker:
+
+```sh
+source env.sh
+PYTHONPATH=src uv run python -m wake_worker.fetch_models kws
+```
+
+The seven pinned files land under `$HF_HOME/../models/kws` (default
+`.../.build-cache/wake/models/kws`). `WAKE_MODELS_DIR` replaces the models root for
+tests. A model that already verifies is left untouched; no existing file is ever
+overwritten; every download is checked against the pin and the command reports
+what it did on stderr. Runtime code never touches the network.
+`models.verify()` fails closed and `models.ensure(spec)` returns the directory
+only when every size and sha256 match. The derived keyword file
+`.wake-keywords-*.txt` is cache state, not part of the pin.
+
+License caveat: the model repository declares `license: apache-2.0`, but its README
+qualifies that with training-data and Piper-voice attribution obligations and the
+published inventory has no standalone LICENSE. It was trained on MLS Spanish plus
+Piper TTS keyword augmentation. **Do not redistribute or bundle the weights**:
+keep them in the local cache and never commit them. `ATTRIBUTION.md` records the
+exact wording observed in the repository and in the legacy lab.
+
+### Phrase, confidence and latency
+
+`KwsDetector(model_dir, phrase="Makise", threshold=0.25)` defaults to the S6
+phrase. The legacy diagnosis (`research/makise-kws/DIAGNOSIS.md` in the read-only
+lab) found that the literal BPE line `▁ma k i se @Makise` did not activate on
+speech, while the model's observed acoustic spelling did. This worker therefore
+configures the BPE line for `maquise` (`▁ma qui se @Makise`) for the default phrase
+but always reports the configured phrase. Custom phrases are limited to one word
+that the model's `bpe.model` and `tokens.txt` can tokenize; anything else raises
+`UnsupportedPhraseError`. Token coverage is not a phoneme guarantee.
+
+sherpa-onnx 2.0.1 returns only the matched keyword string, no probability, so
+`Detection.confidence` is `1.0` and the configured `threshold` is the gate.
+`latency_ms` is measured from `started_at` when the caller supplies it; through
+`VadListener` that is the segment's oldest judged sample, so it includes the
+pre-roll and the whole segment.
 
 ## Core package
 
@@ -95,12 +146,16 @@ reason when `piper`, the voice or `ffmpeg` is missing.
   frames and sends every other write (including `print`) to stderr.
 - `src/wake_worker/sources.py` — 16 kHz mono float32 audio in 512-sample blocks:
   `SyntheticSource` for tests, `WavFileSource` for the developer-only E2E setting.
-- `src/wake_worker/detectors/` — the `Detector`/`Detection` seam and the test-only
-  `EnergyDetector`.
+- `src/wake_worker/detectors/` — the `Detector`/`Detection` seam, the test-only
+  `EnergyDetector`, and `KwsDetector` (sherpa-onnx imported only on construction).
 - `src/wake_worker/listener.py` — the `Listener` seam (`feed`/`reset`),
   `SimpleSegmentListener` (the placeholder energy segmenter) and `VadListener`.
 - `src/wake_worker/core/` — the vendored legacy core: ring buffer, Silero VAD,
   VAD segmenter, phrase matcher (see above).
+- `src/wake_worker/models.py` — the pinned model registry (`ModelSpec`,
+  `model_dir`, fail-closed `verify`, `ensure`).
+- `src/wake_worker/fetch_models.py` — the explicit `python -m
+  wake_worker.fetch_models kws` downloader; the only network path.
 - `src/wake_worker/worker.py` — the seam state machine: handshake, leases, pause/
   resume, listen, capture, ping, quit, and the exit codes above.
 - `src/wake_worker/__main__.py` — the process entry point: claims stdout, configures
@@ -110,5 +165,8 @@ reason when `piper`, the voice or `ffmpeg` is missing.
   generates the Piper speech fixture for the real VAD tests, `tests/fake_vad.py`
   is the scripted `VadModel`, `tests/fake_host.py` is the fake host plus the
   scripted audio source it feeds, and `tests/test_main_e2e.py` drives a real
-  `python -m wake_worker` over pipes.
+  `python -m wake_worker` over pipes. `tests/test_models.py` and
+  `tests/test_fetch_models.py` use fake files and an injected fetcher (no
+  network); `tests/test_kws.py` runs the real model and skips with an explicit
+  reason when it is absent.
 - `ATTRIBUTION.md` — legacy-code origin and third-party licenses.
