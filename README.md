@@ -16,11 +16,22 @@ uv sync
 uv run pytest -q
 ```
 
+`env.sh` also exports `TMPDIR` inside `.build-cache`, and `tests/conftest.py` points
+pytest's `--basetemp` at `$TMPDIR/pytest`, so test scratch never lands in `/tmp`.
 `uv.lock` is committed and `.venv/` is not. The project is not built as a wheel yet
 (`[tool.uv] package = false`), so pytest adds `src/` to `sys.path`.
 
 ## Layout
 
 - `src/wake_worker/protocol.py` — framing, message model, builders, staleness helpers.
-- `tests/` — behavior tests, written test-first.
+- `src/wake_worker/transport.py` — `Transport` seam, `StdioTransport` on raw file
+  descriptors, `MemoryTransport.pair()` for the fake host, and
+  `claim_stdout_for_protocol()`, which reserves fd 1 for frames and sends every
+  other write (including `print`) to stderr.
+- `src/wake_worker/sources.py` — 16 kHz mono float32 audio in 512-sample blocks:
+  `SyntheticSource` for tests, `WavFileSource` for the developer-only E2E setting.
+- `src/wake_worker/detectors/` — the `Detector`/`Detection` seam and the test-only
+  `EnergyDetector`.
+- `tests/` — behavior tests, written test-first; `tests/synth.py` generates the
+  synthetic audio (silence, tone, noise, speech-like burst).
 - `ATTRIBUTION.md` — legacy-code origin and third-party licenses.
