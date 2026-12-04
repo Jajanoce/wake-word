@@ -157,12 +157,15 @@ def test_the_build_computes_the_entry_digest_and_keeps_every_field(tmp_path):
     assert stat.S_ISREG(mode), "the entry must be a regular file"
     assert mode & 0o111, "the entry must be executable"
     text = entry.read_text(encoding="utf-8")
-    assert text.startswith("#!/bin/sh\n")
-    assert "PYTHONPATH=" in text and " exec " in text
-    engine = text.split(" exec ", 1)[1].split(" -m wake_worker", 1)[0].strip("'")
-    assert Path(engine).is_absolute()
-    assert "PATH=" not in text.split("PYTHONPATH=", 1)[1].split("exec", 1)[0]
-    assert "env " not in text
+    assert text == (
+        "#!/bin/sh\n"
+        "# Developer-only entry (ODD T8a): absolute paths of this machine.\n"
+        "# The host launches it with an empty process environment; cwd = data dir.\n"
+        "# -P keeps the data directory off sys.path, so a shadow wake_worker\n"
+        "# module there is never imported.\n"
+        f"PYTHONPATH={builder.shell_quote(str(PROJECT_ROOT / 'src'))} "
+        f"exec {builder.shell_quote(sys.executable)} -P -m wake_worker\n"
+    )
 
 
 def test_the_package_holds_only_the_entry_and_the_manifest(tmp_path):
@@ -195,6 +198,137 @@ def test_the_builder_writes_nothing_outside_the_requested_package(tmp_path):
     package = builder.build(out)
 
     assert sorted(path.name for path in out.iterdir()) == [package.name]
+
+
+# --- no symlink is ever followed, and no half-written package is published --
+
+
+def manifest_matches_its_entry(package: Path) -> bool:
+    manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+    digest = hashlib.sha256((package / "run.sh").read_bytes()).hexdigest()
+    return [row["digest"] for row in manifest["platforms"]] == [digest]
+
+
+def package_bytes(package: Path) -> dict[str, bytes]:
+    return {
+        path.name: path.read_bytes() for path in sorted(package.iterdir())
+    }
+
+
+def test_a_pre_existing_symlink_is_replaced_without_touching_its_target(tmp_path):
+    """The builder implements replacement: it never writes through a link."""
+    out = tmp_path / "out"
+    package = out / MOD_ID
+    package.mkdir(parents=True)
+    sentinel = tmp_path / "sentinel.txt"
+    sentinel.write_bytes(b"sentinel bytes")
+    os.chmod(sentinel, 0o640)
+    (package / "run.sh").symlink_to(sentinel)
+    (package / "manifest.json").symlink_to(sentinel)
+
+    rebuilt = builder.build(out)
+
+    assert rebuilt == package
+    assert sentinel.read_bytes() == b"sentinel bytes", "a link target was written"
+    assert stat.S_IMODE(sentinel.stat().st_mode) == 0o640, "a link target was chmodded"
+    assert stat.S_ISREG(sentinel.stat().st_mode)
+    for path in package.rglob("*"):
+        assert not path.is_symlink(), f"{path} is still a symlink"
+    assert stat.S_ISREG((package / "run.sh").lstat().st_mode)
+    assert stat.S_ISREG((package / "manifest.json").lstat().st_mode)
+    assert manifest_matches_its_entry(package)
+
+
+def test_a_symlinked_package_directory_is_refused(tmp_path, capsys):
+    out = tmp_path / "out"
+    out.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    original = elsewhere / "run.sh"
+    original.write_bytes(b"original")
+    (out / MOD_ID).symlink_to(elsewhere)
+
+    code = builder.main(["--out", str(out)])
+
+    assert code == 1
+    assert "is a symlink" in capsys.readouterr().err
+    assert original.read_bytes() == b"original"
+    assert sorted(path.name for path in elsewhere.iterdir()) == ["run.sh"]
+
+
+def test_an_interruption_between_the_two_writes_keeps_the_old_package(
+    tmp_path, monkeypatch
+):
+    out = tmp_path / "out"
+    package = builder.build(out)
+    before = package_bytes(package)
+    other_src = tmp_path / "other-src"
+    (other_src / "wake_worker").mkdir(parents=True)
+    write_file = builder._write_file
+
+    def interrupted(directory, name, data, mode):
+        if name == "manifest.json":
+            raise OSError("simulated interruption between the two writes")
+        return write_file(directory, name, data, mode)
+
+    monkeypatch.setattr(builder, "_write_file", interrupted)
+
+    with pytest.raises(OSError, match="simulated interruption"):
+        builder.build(out, pythonpath=other_src)
+
+    assert package_bytes(package) == before, "the previous package must stay intact"
+    assert manifest_matches_its_entry(package)
+    assert sorted(path.name for path in out.iterdir()) == [MOD_ID], (
+        "staging left behind"
+    )
+
+
+@pytest.mark.parametrize("fail_at", [1, 2], ids=["aside", "publish"])
+def test_an_interruption_during_publish_never_leaves_a_mismatched_package(
+    tmp_path, monkeypatch, fail_at
+):
+    out = tmp_path / "out"
+    package = builder.build(out)
+    before = package_bytes(package)
+    other_src = tmp_path / "other-src"
+    (other_src / "wake_worker").mkdir(parents=True)
+    rename = builder._rename
+    calls: list[tuple[Path, Path]] = []
+
+    def interrupted(source, target):
+        calls.append((Path(source), Path(target)))
+        if len(calls) == fail_at:
+            raise OSError("simulated interruption during publish")
+        return rename(source, target)
+
+    monkeypatch.setattr(builder, "_rename", interrupted)
+
+    with pytest.raises(OSError, match="simulated interruption"):
+        builder.build(out, pythonpath=other_src)
+
+    assert package.is_dir(), "the previous package is intact (never absent here)"
+    assert package_bytes(package) == before, "a half-published package was accepted"
+    assert manifest_matches_its_entry(package)
+    assert sorted(path.name for path in out.iterdir()) == [MOD_ID], (
+        "scratch left behind"
+    )
+
+
+def test_a_first_build_interrupted_during_publish_leaves_no_package(
+    tmp_path, monkeypatch
+):
+    out = tmp_path / "out"
+
+    def interrupted(source, target):
+        raise OSError("simulated interruption during the first publish")
+
+    monkeypatch.setattr(builder, "_rename", interrupted)
+
+    with pytest.raises(OSError, match="simulated interruption"):
+        builder.build(out)
+
+    assert not (out / MOD_ID).exists(), "an incomplete package must not be published"
+    assert sorted(path.name for path in out.iterdir()) == [], "staging left behind"
 
 
 # --- the entry under the host's launch environment ------------------------
@@ -256,6 +390,51 @@ def test_the_entry_completes_the_handshake_with_an_empty_environment(tmp_path):
     assert b"engine=energy" in stderr
     assert b"Traceback" not in stderr
     assert sorted(path.name for path in data_dir.iterdir()) == ["settings.json"]
+
+
+def test_the_entry_never_imports_a_shadow_module_from_the_data_directory(tmp_path):
+    package = builder.build(tmp_path / "build")
+    audio = tmp_path / "audio"
+    audio.mkdir()
+    wav = synth.write_wav(
+        audio / "utterance.wav",
+        np.concatenate([synth.silence(0.3), synth.speech_like(0.6), synth.silence(1.0)]),
+    )
+    data_dir = tmp_path / "data"
+    write_settings(data_dir, {"engine": "energy", "dev_wav_path": str(wav)})
+    marker = data_dir / "shadow-imported.txt"
+    shadow = f"open({str(marker)!r}, 'w').write(__name__ + '\\n')\n"
+    (data_dir / "wake_worker.py").write_text(shadow, encoding="utf-8")
+    (data_dir / "wake_worker").mkdir()
+    (data_dir / "wake_worker" / "__init__.py").write_text(shadow, encoding="utf-8")
+    before = sorted(path.name for path in data_dir.iterdir())
+
+    process = subprocess.Popen(  # noqa: S603 - the entry path, no shell
+        [str(package / "run.sh")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={},
+        cwd=str(data_dir),
+    )
+    try:
+        host = PipeHost(process)
+        host.send(p.make_hello(session_token=TOKEN, generation=1))
+        ready = host.read()
+        assert ready["type"] == "ready"
+        assert host.read() == p.make_status(state="paused")
+        host.send(p.make_quit())
+        assert host.read() == p.make_status(state="stopped")
+        assert process.wait(timeout=TIMEOUT) == 0
+    finally:
+        stderr = process.stderr.read() if process.stderr is not None else b""
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+
+    assert b"engine=energy" in stderr
+    assert not marker.exists(), "the data directory was on sys.path"
+    assert sorted(path.name for path in data_dir.iterdir()) == before
 
 
 class PipeHost:
