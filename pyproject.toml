@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Standalone wake-word detector worker for Utsuwa (Linux), spoken to over a stdout pipe seam."
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "faster-whisper>=1.2.1",
     "numpy>=2.5.5",
 ]
 

@@ -2,7 +2,9 @@
 
 Standalone wake-word detector worker for Utsuwa (Linux only). The host launches it
 as a child process and speaks to it over a stdout pipe; the seam protocol lives in
-`src/wake_worker/protocol.py` and stdout carries protocol bytes only.
+`src/wake_worker/protocol.py` and stdout carries protocol bytes only. Its reusable
+core (ring buffer, Silero VAD, segmenter, phrase matcher) is in
+`src/wake_worker/core/`.
 
 ## Development
 
@@ -40,12 +42,43 @@ v0 limitations, all deliberate:
 - Transcription runs synchronously inside the single loop, so a slow ASR engine
 delays `ping` for the length of one inference. A later task threads it.
 - The wake engine is the energy placeholder (`EnergyDetector` plus
-`SimpleSegmentListener`); it detects a loud segment, not the phrase. T4/T5 add the
-real KWS and Whisper engines, and T3 replaces the segmenter with a VAD one.
+`SimpleSegmentListener`); it detects a loud segment, not the phrase. T3 added the
+VAD segmenter and `VadListener` to `src/wake_worker/core/`; the process still
+wires the placeholder until T4/T5 add the KWS and Whisper engines.
 - Capture endpointing uses a fixed block-RMS threshold
 (`worker.CAPTURE_SILENCE_RMS`), not a VAD.
 - When the developer WAV runs out, the stream stays open but is no longer read;
 the worker keeps answering host messages and a `capture` is discarded.
+
+## Core package
+
+`src/wake_worker/core/` is the reusable, engine-agnostic core vendored from the
+legacy lab (AGPL-3.0, owner's code; origin and line ranges in `ATTRIBUTION.md`).
+Importing it is light: `faster_whisper` and `onnxruntime` are imported only when a
+`SileroVad` is constructed.
+
+- `ring.py` — `RingBuffer`: a bounded float32 window (30 s by default) addressed
+  by absolute sample index, with `append`, `get(start, end)` and `latest(n)` for
+  pre-roll reads.
+- `vad.py` — `VadModel` protocol (`probability(block)` / `reset()`) and
+  `SileroVad`, which runs the Silero ONNX asset bundled with `faster_whisper`
+  (`faster_whisper.vad.get_vad_model().session`, 512-sample windows at 16 kHz with
+  64 samples of context and h/c state carried between windows).
+- `segmenter.py` — `SegmenterConfig` (legacy thresholds: 0.50/0.35, 96 ms of
+  speech, 320 ms of silence, 600 ms pre-roll, 400 ms post-roll, 15 s max) and
+  `VadSegmenter.feed(block, now) -> Segment | None`, which closes a segment on
+  silence or at the maximum length and cuts it out of the ring buffer.
+- `matcher.py` — `PhraseMatcher(phrase="Makise", aliases=("maquise",))`:
+  case/accent folding, punctuation stripped, whole words only, returning
+  `Match(word, start, end)`; the phrase is per instance, so S6 can configure it.
+- `VadListener` in `src/wake_worker/listener.py` — the `Listener` implementation
+  that feeds the segmenter and calls the detector once per finished segment.
+
+The core tests run with a scripted `VadModel` (`tests/fake_vad.py`), so they need
+no model. The real Silero tests generate a short Spanish utterance with the local
+Piper voice (`tests/speech.py`, cached under
+`.build-cache/wake/corpus`, `ffmpeg` resampling) and are skipped with an explicit
+reason when `piper`, the voice or `ffmpeg` is missing.
 
 ## Layout
 
@@ -58,14 +91,18 @@ the worker keeps answering host messages and a `capture` is discarded.
   `SyntheticSource` for tests, `WavFileSource` for the developer-only E2E setting.
 - `src/wake_worker/detectors/` — the `Detector`/`Detection` seam and the test-only
   `EnergyDetector`.
-- `src/wake_worker/listener.py` — the `Listener` seam (`feed`/`reset`) and
-  `SimpleSegmentListener`, the placeholder energy segmenter.
+- `src/wake_worker/listener.py` — the `Listener` seam (`feed`/`reset`),
+  `SimpleSegmentListener` (the placeholder energy segmenter) and `VadListener`.
+- `src/wake_worker/core/` — the vendored legacy core: ring buffer, Silero VAD,
+  VAD segmenter, phrase matcher (see above).
 - `src/wake_worker/worker.py` — the seam state machine: handshake, leases, pause/
   resume, listen, capture, ping, quit, and the exit codes above.
 - `src/wake_worker/__main__.py` — the process entry point: claims stdout, configures
   stderr logging, reads the environment, and exits with `Worker.run()`'s code.
 - `tests/` — behavior tests, written test-first; `tests/synth.py` generates the
-  synthetic audio (silence, tone, noise, speech-like burst), `tests/fake_host.py`
-  is the fake host plus the scripted audio source it feeds, and
-  `tests/test_main_e2e.py` drives a real `python -m wake_worker` over pipes.
+  synthetic audio (silence, tone, noise, speech-like burst), `tests/speech.py`
+  generates the Piper speech fixture for the real VAD tests, `tests/fake_vad.py`
+  is the scripted `VadModel`, `tests/fake_host.py` is the fake host plus the
+  scripted audio source it feeds, and `tests/test_main_e2e.py` drives a real
+  `python -m wake_worker` over pipes.
 - `ATTRIBUTION.md` — legacy-code origin and third-party licenses.
