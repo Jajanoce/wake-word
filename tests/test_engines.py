@@ -252,13 +252,14 @@ def test_the_models_dir_setting_reaches_ensure(fake_stack, tmp_path):
     assert fake_stack["roots"] == [tmp_path]
 
 
-def test_a_host_settings_file_selects_the_cwd_models_root(
+def test_a_host_settings_file_ignores_the_developer_environment(
     fake_stack, tmp_path, monkeypatch
 ):
-    # A valid settings.json was loaded: the default root is `<cwd>/models`, even
-    # when that directory does not exist yet.
-    monkeypatch.delenv("WAKE_MODELS_DIR", raising=False)
-    monkeypatch.delenv("HF_HOME", raising=False)
+    # A valid launch-settings.json was loaded: the default root is `<cwd>/models`,
+    # even when that directory does not exist yet, and a leftover developer
+    # variable or HF_HOME cannot redirect it (host mode ignores both).
+    monkeypatch.setenv("WAKE_MODELS_DIR", str(tmp_path / "stale"))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "cache" / "hf"))
     monkeypatch.chdir(tmp_path)
 
     build_engine(EngineSettings(engine="whisper", source="file"))

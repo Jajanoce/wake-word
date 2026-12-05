@@ -46,10 +46,13 @@ constant or field can drift silently.
 | §11 manifest v2 | the developer package (`src/wake_worker/package/`) carries the manifest with id `utsuwa.wake` = `ready.mod_id`, one `linux` platform row and the digest of its entry |
 | §12 and Appendix A: the 17 golden vectors | reproduced byte for byte, including the `ready`/`pong`/`lease_released` frames the worker emits |
 
-The seam carries **no settings**: the host writes `settings.json` into the package
-data directory (the worker's cwd) before each launch, outside the wire, and the
-worker reads it once at startup. That is the supervisor decision of T8a; the
-manifest's `settings` describes those values for the host UI (§11).
+The seam carries **no settings**: the host writes `launch-settings.json` into the
+package data directory (the worker's cwd) before each launch, outside the wire,
+and the worker reads it once at startup. That is the supervisor decision of T8a,
+with the file name set by the host coordinator's contract update (ODD T9). The
+host's own `settings.json` in the same directory is host-internal: the worker
+never reads it and never writes it. The manifest's `settings` describes the
+delivered values for the host UI (§11).
 
 Worker failure → wire code: audio open/read failure → `E_AUDIO_DEVICE`; wake
 engine or ASR failure (and a capture with no transcriber) → `E_MODEL`; a second
@@ -60,11 +63,11 @@ those mod-side choices open (§14).
 ## Running the worker
 
 `python -m wake_worker` speaks the seam on stdout. Settings come from a file the
-host writes (`settings.json`, below) and, only as a developer fallback when that
-file is missing or invalid, from the environment. argv is never read for
-behavior.
+host writes (`launch-settings.json`, below) and, only as a developer fallback
+when that file is missing or invalid, from the environment. argv is never read
+for behavior.
 
-### The settings file (`settings.json`, T8a)
+### The settings file (`launch-settings.json`, T8a/T9)
 
 The host writes one JSON document into the package data directory, which is the
 worker's cwd, before every launch:
@@ -73,11 +76,13 @@ worker's cwd, before every launch:
 {"schemaVersion": 1, "modId": "utsuwa.wake", "values": {"phrase": "Makise"}}
 ```
 
-The worker reads exactly `<cwd>/settings.json` -- a relative path, no other
-location, no search upwards, and **no hot reload** (a change needs a restart).
-The envelope is strict: only `schemaVersion`, `modId` and `values`, with
-`schemaVersion` exactly `1` and `modId` exactly `utsuwa.wake`. Every `values` key
-is optional inside a valid file:
+The worker reads exactly `<cwd>/launch-settings.json` -- a relative path, no
+other location, no search upwards, and **no hot reload** (a change needs a
+restart). The host's own `settings.json` in the same directory is host-internal
+and is never read or written by the worker. The envelope is strict: only
+`schemaVersion`, `modId` and `values`, with `schemaVersion` exactly `1` and
+`modId` exactly `utsuwa.wake`. Every `values` key is optional inside a valid
+file:
 
 | key | type | default | meaning |
 | --- | --- | --- | --- |
@@ -87,12 +92,15 @@ is optional inside a valid file:
 | `device` | `auto`, `cpu`, `cuda` | `"auto"` | `auto` tries CUDA `float16` and falls back to CPU `int8` |
 | `handoff` | JSON boolean | `true` | reuse the detected wake segment for `capture` (T7) |
 | `dev_wav_path` | string | `""` | developer-only WAV source instead of a microphone; absolute or relative to the cwd |
-| `models_dir` | string | `""` | models root; absolute or relative to the cwd; empty uses the mode default: `<cwd>/models` after a valid file, else the project cache |
+| `models_dir` | string | `"models"` | models root; absolute, or relative to the cwd. `"models"` is `<cwd>/models` (`data/<id>/models`) in host mode; `""` is accepted and means the same default |
 
 `models_dir` is this worker's addition to the supervisor's list of settings: the
 seam's launch environment carries no `HF_HOME`, so the host has to be able to say
-where the downloaded models live. `WAKE_MODELS_DIR` stays the developer fallback
-for this one key, because it is a path and not a value the host displays.
+where the downloaded models live. The host never downloads models: fetching is a
+manual developer step (`python -m wake_worker.fetch_models ...`, below). A host
+purge deletes `data/<id>`, including a `<cwd>/models`, so models that must
+survive a purge normally live outside the data directory via an absolute
+`models_dir`.
 
 Precedence: a **valid file** wins over the `WAKE_*` **environment**, which wins
 over the **safe defaults**. One unknown key at any level, a wrong type, a wrong
@@ -107,28 +115,34 @@ setting.
 
 ### Where the models live
 
-The models root decides which model the worker verifies and loads, and it is
-chosen in this order:
+A valid `launch-settings.json` selects **host mode**:
 
-1. a non-empty `models_dir` setting (absolute, or relative to the cwd);
-2. `WAKE_MODELS_DIR` (developer fallback, still supported);
-3. the `models` sibling of `HF_HOME` when that is set;
-4. the **mode default**: a valid `settings.json` was loaded -> `<cwd>/models`,
-   whether or not that directory exists yet; no file, an invalid file, or an
-   environment/standalone launch -> the project cache
-   `.build-cache/wake/models` (the pre-T8a standalone root).
+1. the `models_dir` setting (absolute, or relative to the cwd), with default
+   `"models"` and `""` accepted as that same default -> `<cwd>/models`
+   (`data/<id>/models`), whether or not that directory exists yet.
+
+Host mode **ignores** `WAKE_MODELS_DIR` and `HF_HOME`: the host launches the
+worker with an empty environment, so its file is the only settings source. A
+missing model fails closed on the named root, and exit 4 names it.
+
+Without a valid file the worker is a **standalone** launch: no file, an invalid
+file, the fetch CLI, or a developer environment run. Its pre-T8a precedence is
+unchanged:
+
+1. `WAKE_MODELS_DIR`;
+2. the `models` sibling of `HF_HOME` when that is set;
+3. the project cache `.build-cache/wake/models`.
 
 The mode decides, never directory existence: an existing empty `<cwd>/models`
-is ignored without a settings file, and a valid file fails closed on
-`<cwd>/models` when the model is missing there (exit 4 names that root).
-`WAKE_MODELS_DIR` beats the mode default even in host mode, because it is a
-path, not a value the host displays.
+is ignored without a settings file, a valid file fails closed on `<cwd>/models`
+when the model is missing there, and an invalid file logs one `settings:` line
+and falls back to the standalone behavior.
 
 ### Developer environment (fallback)
 
 The `WAKE_*` variables are a developer fallback, not a delivery path: the host
 launch environment is empty and the spec says no host behavior depends on them.
-They apply only when `settings.json` is absent or invalid:
+They apply only when `launch-settings.json` is absent or invalid:
 
 | variable | meaning |
 | --- | --- |
@@ -138,7 +152,7 @@ They apply only when `settings.json` is absent or invalid:
 | `WAKE_PHRASE` | S6 wake phrase; defaults to `Makise`. It reaches both real engines, and each derives its hint prompt from it (`Vocabulario: Makise.`). The energy placeholder ignores it. |
 | `WAKE_DEV_WAV` | Developer-only audio: a 16 kHz mono 16-bit WAV replayed block by block through `WavFileSource`. Unset means there is no microphone backend yet, so a `lease_granted` is answered with `error{E_AUDIO_DEVICE}`. |
 | `WAKE_HANDOFF` | `on` (default) or `off`: answer `capture` from the VAD segment that produced the wake (one-breath «Makise, abre la ventana») instead of recording a second utterance. Note the file uses a JSON boolean, the variable `on`/`off`. See [Wake-utterance handoff](#wake-utterance-handoff-t7). |
-| `WAKE_MODELS_DIR` | models root; defaults to the `models` sibling of `HF_HOME` when that is set, else the mode default (`.build-cache/wake/models` for the standalone launch this variable belongs to). |
+| `WAKE_MODELS_DIR` | standalone models root; defaults to the `models` sibling of `HF_HOME` when that is set, else the project cache `.build-cache/wake/models`. Ignored in host mode, like `HF_HOME`. |
 
 ### Empty environment
 
@@ -146,8 +160,9 @@ The host launches the process with an **empty** environment (`env_clear()`: no
 `PATH`, no `HOME`), `argv` = the entry only, and cwd = the package data
 directory (spec Addendum A.3). Nothing the worker needs comes from a variable:
 the settings file is relative to the cwd, every configured path is absolute or
-cwd-relative, and the models root is the project cache: with no settings file the
-worker is a standalone launch, so it does not adopt a `<cwd>/models` directory.
+cwd-relative, and the models root comes from `launch-settings.json` (host mode:
+its `models_dir`, default `models` = `data/<id>/models`) or, without that file,
+from the standalone project cache.
 `HOME`, `PATH`,
 `HF_HOME`, `TMPDIR` and the `XDG_*` variables are never required. The tests
 spawn the interpreter with `env={}` (a `-I -c` bootstrap supplies the module
@@ -161,15 +176,27 @@ that corpus, while KWS lost one utterance in three, so KWS is an explicit opt-in
 threshold; KWS keeps its 0.25 spotter threshold. The handoff is on by default;
 the listening engine is otherwise unchanged.
 
-Exit codes: `0` clean shutdown (`quit`, end of file, or the host closed the pipe),
-`2` a fatal frame after `ready`, `3` no valid `hello` before the worker was ready,
-`4` the selected engine or model cannot start (a bad `WAKE_*` value in the
-developer fallback, a missing or corrupt model, or an explicit `cuda` that cannot
-start). Exit 4 happens before `ready`: stderr carries one
+### Exit codes
+
+| code | meaning | protocol bytes on stdout | host handling (suggestion) |
+| --- | --- | --- | --- |
+| 0 | clean shutdown (quit or host EOF at a frame boundary) | yes: `ready` and the session frames | normal stop; do not restart |
+| 1 | unexpected exception (traceback on stderr) | possible, if it happens after `ready` | a defect: report the stderr traceback; not retryable without a fix |
+| 2 | fatal protocol error | possible, if it happens after `ready` | fix the protocol mismatch; a retry without a change fails again |
+| 3 | bad handshake before ready | none | fix the handshake; a retry without a change fails again |
+| 4 | launch/engine configuration failure before any protocol byte | none | a setup problem: supply the models or change the settings; a retry without a change cannot succeed |
+
+`wake_worker.__main__.EXIT_CODES` is the single source of the code/meaning rows
+and `tests/test_exit_codes.py` compares this table against it, so the two cannot
+drift. Exit 4 happens before `ready`: stderr carries one
 `engine configuration failed` line and stdout carries no protocol byte, because
 a worker that cannot listen must never claim the seam. An invalid
-`settings.json` is **not** an exit 4: it falls back and the model decides.
+`launch-settings.json` is **not** an exit 4: it falls back and the model decides.
 Everything else goes to stderr as `logging` output; nothing is ever printed.
+
+The host handling column is a suggestion, not a seam requirement: of these, only
+4 is a setup problem the user can fix by supplying models or changing a setting,
+so retrying it without a change cannot succeed.
 
 v0 limitations, all deliberate:
 
@@ -217,6 +244,17 @@ root outside a `.build-cache` directory. The package holds exactly two files:
 digest; the builder fills the host `arch` and the digest of the entry it writes.
 The package directory is mode `0700`, the entry `0755`, and nothing inside is a
 symlink (the host rejects one, spec A.3).
+
+The host launches the entry with `env={}` and cwd = the package data directory
+(`data/<id>/`). Before every launch it writes `launch-settings.json` into that
+cwd; the file is not part of the package. Its `models_dir` setting defaults to
+`"models"`, i.e. `data/<id>/models`, and an absolute path is allowed. The host
+**never downloads models**: fetching into the default directory, an absolute
+`models_dir`, or the project cache is the manual step below
+(`python -m wake_worker.fetch_models ...`). A host purge deletes `data/<id>`,
+including models placed in its `models` default, so models that must survive a
+purge should normally live outside the data directory via an absolute
+`models_dir` -- a developer decision, not a host guarantee.
 
 The build is **atomic and never follows a link**. Both files are written as
 fresh regular files in a staging directory under the output root (inside
@@ -273,9 +311,11 @@ set, else the `models` sibling of `HF_HOME` (with `env.sh`,
 `.../.build-cache/wake/models`), else the standalone default for a CLI run, that
 same project cache: an older standalone launch keeps finding what it already
 verified, and a `<cwd>/models` directory never silently captures the download.
-The worker does not rely on
-the CLI's choice: it reads its own `models_dir` setting (absolute, or relative to
-its cwd). A model that already verifies is left untouched; no existing file is ever
+The CLI is always a standalone launch: a `launch-settings.json` in its cwd does
+not change the destination. The worker does not rely on the CLI's choice: in
+host mode it reads its own `models_dir` setting (default `models`, absolute or
+relative to its cwd) and ignores the developer environment. A model that already
+verifies is left untouched; no existing file is ever
 overwritten; every download is checked against the pin and the command reports
 what it did on stderr. Runtime code never touches the network.
 `models.verify()` fails closed and `models.ensure(spec)` returns the directory
@@ -531,14 +571,14 @@ reason when `piper`, the voice or `ffmpeg` is missing.
   wake_worker.fetch_models kws` downloader; the only network path.
 - `src/wake_worker/worker.py` — the seam state machine: handshake, leases, pause/
   resume, listen, capture, ping, quit, and the exit codes above.
-- `src/wake_worker/settings.py` — the host's `settings.json`: strict validation,
-  the environment fallback, the safe-default fallback and its one stderr line,
-  and the reported source that selects the models-root mode.
+- `src/wake_worker/settings.py` — the host's `launch-settings.json`: strict
+  validation, the environment fallback, the safe-default fallback and its one
+  stderr line, and the reported source that selects the models-root mode.
 - `src/wake_worker/package/` — the developer-only manifest v2
   (`manifest.template.json`) and its builder `build_dev_package.py`.
 - `src/wake_worker/__main__.py` — the process entry point: claims stdout, configures
-  stderr logging, loads `settings.json` (or the environment), and exits with
-  `Worker.run()`'s code.
+  stderr logging, loads `launch-settings.json` (or the environment), exports the
+  documented `EXIT_CODES`, and exits with `Worker.run()`'s code.
 - `tests/` — behavior tests, written test-first; `tests/synth.py` generates the
   synthetic audio (silence, tone, noise, speech-like burst), `tests/speech.py`
   generates the Piper speech fixture for the real VAD/Whisper tests,

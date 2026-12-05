@@ -278,8 +278,9 @@ def test_ensure_root_is_keyword_only():
 def test_resolve_root_uses_the_cwd_models_in_host_mode_without_the_directory(
     tmp_path,
 ):
-    # A valid settings.json was loaded: the host's default root is <cwd>/models
-    # whether or not it exists yet (a missing model fails closed on that path).
+    # A valid launch-settings.json was loaded: the host's default root is
+    # <cwd>/models whether or not it exists yet (a missing model fails closed
+    # on that path).
     assert models.resolve_root(environ={}, cwd=tmp_path, mode="host") == (
         tmp_path / "models"
     )
@@ -316,14 +317,42 @@ def test_resolve_root_rejects_an_unknown_mode(tmp_path):
         models.resolve_root(environ={}, cwd=tmp_path, mode="elsewhere")
 
 
-def test_resolve_root_keeps_the_variable_and_hf_home_before_the_mode(tmp_path):
+def test_resolve_root_ignores_the_environment_in_host_mode(tmp_path):
+    # The host launches with an empty environment; a leftover developer variable
+    # must never redirect the models root away from the file's setting.
+    environ = {
+        "WAKE_MODELS_DIR": str(tmp_path / "stale-override"),
+        "HF_HOME": str(tmp_path / "cache" / "hf"),
+    }
+
+    assert (
+        models.resolve_root("", environ=environ, cwd=tmp_path, mode="host")
+        == tmp_path / models.DEFAULT_MODELS_DIRNAME
+    )
     assert (
         models.resolve_root(
-            "",
-            environ={"WAKE_MODELS_DIR": str(tmp_path / "override")},
-            cwd=tmp_path,
-            mode="host",
+            models.DEFAULT_MODELS_DIRNAME, environ=environ, cwd=tmp_path, mode="host"
         )
+        == tmp_path / "models"
+    )
+    assert (
+        models.resolve_root("shared/models", environ=environ, cwd=tmp_path, mode="host")
+        == tmp_path / "shared" / "models"
+    )
+    absolute = tmp_path / "elsewhere"
+    assert models.resolve_root(absolute, environ=environ, cwd="/data", mode="host") == (
+        absolute
+    )
+
+
+def test_resolve_root_keeps_the_variable_and_hf_home_in_standalone_mode(tmp_path):
+    # Standalone precedence is unchanged: WAKE_MODELS_DIR > HF_HOME > project cache.
+    both = {
+        "WAKE_MODELS_DIR": str(tmp_path / "override"),
+        "HF_HOME": str(tmp_path / "cache" / "hf"),
+    }
+    assert (
+        models.resolve_root("", environ=both, cwd=tmp_path, mode="standalone")
         == tmp_path / "override"
     )
     assert (
@@ -331,7 +360,7 @@ def test_resolve_root_keeps_the_variable_and_hf_home_before_the_mode(tmp_path):
             "",
             environ={"HF_HOME": str(tmp_path / "cache" / "hf")},
             cwd=tmp_path,
-            mode="host",
+            mode="standalone",
         )
         == tmp_path / "cache" / "models"
     )

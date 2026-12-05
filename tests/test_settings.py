@@ -1,10 +1,11 @@
 """Behavior tests for the package settings file (ODD T8a, S6/S7).
 
-The host writes `settings.json` into the package data directory, which is the
-worker's cwd, before every launch. The loader reads exactly that one relative
-path, validates it strictly and never crashes: a missing or invalid file falls
-back to the developer environment and then to the safe defaults, with one line
-on stderr saying why. Nothing is ever written to stdout.
+The host writes `launch-settings.json` into the package data directory, which is
+the worker's cwd, before every launch. The loader reads exactly that one
+relative path, validates it strictly and never crashes: a missing or invalid
+file falls back to the developer environment and then to the safe defaults,
+with one line on stderr saying why. Nothing is ever written to stdout, and the
+host's own `settings.json` in the same directory is never read or written.
 """
 
 from __future__ import annotations
@@ -15,11 +16,12 @@ from pathlib import Path
 
 import pytest
 
+from wake_worker import models
 from wake_worker import settings as settings_module
 from wake_worker.engines import EngineConfigError, EngineSettings
 from wake_worker.settings import ADVERTISED_ENGINES, load_settings
 
-SETTINGS_NAME = "settings.json"
+SETTINGS_NAME = "launch-settings.json"
 LOGGER = "wake_worker.settings"
 
 VALID_VALUES = {
@@ -157,12 +159,54 @@ def test_a_relative_file_path_is_read_from_the_cwd(tmp_path, monkeypatch):
     assert load_settings(environ={}).engine == "kws"
 
 
-def test_only_settings_json_in_the_cwd_is_read(tmp_path):
+def test_only_launch_settings_json_in_the_cwd_is_read(tmp_path):
     write_settings(tmp_path, VALID_DOCUMENT)
     data_dir = tmp_path / "data"
     data_dir.mkdir()
 
     assert load_settings(data_dir, environ={}) == EngineSettings()
+
+
+def write_decoy(directory: Path) -> tuple[Path, bytes]:
+    """The host's own setting document: never read, never written by the worker."""
+    path = Path(directory) / "settings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "modId": "utsuwa.wake",
+                "values": {"engine": "kws", "phrase": "decoy"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path, path.read_bytes()
+
+
+def test_a_decoy_settings_json_is_never_read_or_written(tmp_path):
+    # A missing launch-settings.json is the defaults, and the host's internal file
+    # next to it changes nothing and stays byte-identical.
+    decoy, before = write_decoy(tmp_path)
+
+    settings = load_settings(tmp_path, environ={})
+
+    assert settings == EngineSettings()
+    assert settings.mode == "standalone"
+    assert decoy.read_bytes() == before, "the worker wrote the host's file"
+
+
+def test_a_valid_launch_settings_json_wins_over_a_decoy_settings_json(tmp_path):
+    write_settings(
+        tmp_path,
+        {"schemaVersion": 1, "modId": "utsuwa.wake", "values": {"engine": "whisper"}},
+    )
+    decoy, before = write_decoy(tmp_path)
+
+    settings = load_settings(tmp_path, environ={})
+
+    assert settings.engine == "whisper", "the host-internal file must be ignored"
+    assert settings.source == "file"
+    assert decoy.read_bytes() == before
 
 
 def test_a_valid_file_wins_over_the_environment(tmp_path):
@@ -302,6 +346,24 @@ def test_a_missing_key_uses_its_default(tmp_path):
     assert settings.device == "cpu"
     assert settings.phrase == "Makise", "a valid file is the only settings source"
     assert settings.whisper_model == "small"
+    assert settings.models_dir == settings_module.MODELS_DIR_DEFAULT
+
+
+@pytest.mark.parametrize("values", [{}, {"models_dir": ""}], ids=["absent", "empty"])
+def test_the_models_dir_default_is_models(tmp_path, values):
+    # The manifest declares "models" and "" means "use that default": both
+    # resolve to <cwd>/models in host mode (models.resolve_root).
+    write_settings(
+        tmp_path,
+        {"schemaVersion": 1, "modId": "utsuwa.wake", "values": values},
+    )
+
+    settings = load_settings(tmp_path, environ={})
+
+    assert settings.models_dir == settings_module.MODELS_DIR_DEFAULT == "models"
+    assert models.resolve_root(
+        settings.models_dir, environ={}, cwd=tmp_path, mode=settings.mode
+    ) == (tmp_path / "models")
 
 
 def test_the_loader_reads_the_file_fresh_on_every_call(tmp_path):

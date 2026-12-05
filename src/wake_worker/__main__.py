@@ -2,9 +2,9 @@
 
 stdout belongs to the protocol from the first statement: `claim_stdout_for_protocol`
 takes the pipe before anything else, so logging and stray library writes land on
-stderr. Settings arrive from `settings.json` in the cwd (the host's file) and,
-when that file is missing or invalid, from the `WAKE_*` developer environment;
-argv is never read for behavior.
+stderr. Settings arrive from `launch-settings.json` in the cwd (the host's file)
+and, when that file is missing or invalid, from the `WAKE_*` developer
+environment; argv is never read for behavior.
 
 Engine selection happens before the handshake. A bad setting or a model that is
 missing or does not verify is a launch failure: one `error` line on stderr and
@@ -24,12 +24,31 @@ from .engines import EngineConfigError, EngineSettings, build_engine
 from .settings import load_settings
 from .sources import FrameSource, SourceError, WavFileSource
 from .transport import StdioTransport, claim_stdout_for_protocol
-from .worker import Worker, WorkerConfig
+from .worker import (
+    EXIT_BAD_HANDSHAKE,
+    EXIT_OK,
+    EXIT_PROTOCOL_ERROR,
+    Worker,
+    WorkerConfig,
+)
 
 log = logging.getLogger(__name__)
 
+EXIT_UNEXPECTED: Final = 1
+"""An exception the worker does not catch: Python prints it and exits 1."""
 EXIT_BAD_ENGINE_CONFIG: Final = 4
 """The selected engine or model cannot start; stdout carried no protocol bytes."""
+
+EXIT_CODES: Final[dict[int, str]] = {
+    EXIT_OK: "clean shutdown (quit or host EOF at a frame boundary)",
+    EXIT_UNEXPECTED: "unexpected exception (traceback on stderr)",
+    EXIT_PROTOCOL_ERROR: "fatal protocol error",
+    EXIT_BAD_HANDSHAKE: "bad handshake before ready",
+    EXIT_BAD_ENGINE_CONFIG: (
+        "launch/engine configuration failure before any protocol byte"
+    ),
+}
+"""The worker's exit codes and meanings: the single source of the README table."""
 
 LOG_FORMAT: Final = "wake_worker %(levelname)s %(name)s: %(message)s"
 

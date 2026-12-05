@@ -1,7 +1,7 @@
 """Engine wiring from a settings file or the environment to a listener (S3/S5).
 
-Settings arrive from `settings.json` in the worker's cwd (the host's file, see
-`wake_worker.settings`), else from these environment variables, never argv:
+Settings arrive from `launch-settings.json` in the worker's cwd (the host's file,
+see `wake_worker.settings`), else from these environment variables, never argv:
 
 | variable | values | default |
 |---|---|---|
@@ -11,13 +11,15 @@ Settings arrive from `settings.json` in the worker's cwd (the host's file, see
 | `WAKE_PHRASE` | any phrase with a word character | `Makise` |
 | `WAKE_DEV_WAV` | a 16 kHz mono 16-bit WAV path | unset |
 | `WAKE_HANDOFF` | `on`, `off` | `on` |
-| `WAKE_MODELS_DIR` | the models root | the mode default (see below) |
+| `WAKE_MODELS_DIR` | the standalone models root | the mode default (see below) |
 
-The models root follows the settings source: a **valid `settings.json`** means the
-host mode, so the default root is `<cwd>/models` (present or not); no file, an
-invalid file or an environment-only launch keep the standalone mode and its
-project cache. `WAKE_MODELS_DIR` and `HF_HOME` still apply before either default
-(see `wake_worker.models.resolve_root`).
+The models root follows the settings source: a **valid `launch-settings.json`**
+means the host mode, so the `models_dir` setting (default `models`, relative to
+the cwd) or `<cwd>/models` is the root, and `WAKE_MODELS_DIR`/`HF_HOME` are
+ignored like every other developer variable (the host launches with an empty
+environment). No file, an invalid file or an environment-only launch keep the
+standalone mode and its precedence `WAKE_MODELS_DIR` > `HF_HOME` sibling >
+project cache (see `wake_worker.models.resolve_root`).
 
 The defaults are the D-W2 measurement's recommendation (RESULTS.md §6): in that
 corpus whisper-small is the only configuration with no false positive anywhere
@@ -63,7 +65,8 @@ ENGINES: Final = ("kws", "whisper", "energy")
 WHISPER_MODELS: Final = ("base", "small")
 DEVICES: Final = ("auto", "cpu", "cuda")
 FILE_SOURCE: Final = "file"
-"""A valid `settings.json`: the host launch, whose default root is `<cwd>/models`."""
+"""A valid `launch-settings.json`: the host launch, whose root is `<cwd>/models`
+by default and which ignores the developer environment."""
 ENVIRONMENT_VARIABLES: Final = (
     "WAKE_ENGINE",
     "WAKE_WHISPER_MODEL",
@@ -102,10 +105,12 @@ class EngineSettings:
     handoff: bool = True
     """T7: reuse the detected wake segment for capture instead of recording."""
     models_dir: str = ""
-    """T8a: the pinned models root; empty keeps `WAKE_MODELS_DIR` and the default.
+    """The pinned models root: "" keeps the mode default, host mode resolves it.
 
-    Resolved by `models.resolve_root` against the worker's cwd: an absolute path
-    or a path relative to the data directory, never an environment requirement.
+    A valid settings file defaults this key to `models` (relative to the cwd);
+    an absolute path is allowed. `models.resolve_root` resolves it against the
+    data directory, never against an environment requirement. The standalone
+    launch keeps "" so `WAKE_MODELS_DIR` and `HF_HOME` still apply there.
     """
     source: str = "defaults"
     """Which source produced the values: `file`, `env` or `defaults` (metadata).

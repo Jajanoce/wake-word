@@ -455,7 +455,8 @@ def test_the_kws_opt_in_wake_then_capture_transcribes_with_whisper(tmp_path):
 EMPTY_ENV: Final[dict[str, str]] = {}
 """`env={}`: exactly the host's launch environment (A.3) -- no PATH and no HOME."""
 
-SETTINGS: Final = "settings.json"
+SETTINGS: Final = "launch-settings.json"
+"""The host's delivery file name in the cwd; its own settings.json is ignored."""
 
 
 def empty_environment_command() -> list[str]:

@@ -1,15 +1,21 @@
-"""The package's `settings.json`: the host's file, the environment, the defaults.
+"""The package's `launch-settings.json`: the host's file, the environment, defaults.
 
 The host writes one settings file into the package data directory, which is the
-worker's cwd, before every launch (supervisor decision, ODD T8a):
+worker's cwd, before every launch (supervisor decision, ODD T8a; the file name
+was corrected to `launch-settings.json` by the host coordinator's contract
+update, ODD T9):
 
     {"schemaVersion": 1, "modId": "utsuwa.wake", "values": {...}}
 
-`load_settings` reads exactly `<cwd>/settings.json` -- no other location, no
-search upwards, no hot reload -- and returns validated `EngineSettings`. The
-precedence is: a **valid file** wins over the `WAKE_*` **environment variables**,
-which win over the **safe defaults**. The environment stays supported as the
-developer fallback the existing tests use; the host does not deliver it.
+`load_settings` reads exactly `<cwd>/launch-settings.json` -- no other location,
+no search upwards, no hot reload -- and returns validated `EngineSettings`. The
+host's own `settings.json` in the same directory is host-internal: the worker
+never reads it and never writes either file.
+
+The precedence is: a **valid file** wins over the `WAKE_*` **environment
+variables**, which win over the **safe defaults**. The environment stays
+supported as the developer fallback the existing tests use; the host does not
+deliver it.
 
 Strictness is whole-file: one unknown key at any level, a wrong type, a wrong
 `schemaVersion` or `modId`, a duplicate JSON key or a non-finite number makes
@@ -22,13 +28,13 @@ is a missing phrase, not a broken file: the default phrase applies, one stderr
 line says so, and every other value is kept -- the host sends "" for an unset
 string setting.
 
-`load_settings` reports which source produced the values on the returned
-`EngineSettings.source` (`file`, `env` or `defaults`). `EngineSettings.mode`
-derives the models-root policy from it: a valid file means host mode and its
-`<cwd>/models` default, everything else keeps the standalone project cache.
-
-`models_dir` keeps `WAKE_MODELS_DIR` as a fallback because it is a path, not a
-value the host displays: see `wake_worker.models.resolve_root`.
+`models_dir` defaults to `models` in a valid file (relative to the cwd) and `""`
+is accepted as "use that default"; the standalone fallback keeps `WAKE_MODELS_DIR`
+> `HF_HOME` > project cache. `load_settings` reports which source produced the
+values on the returned `EngineSettings.source` (`file`, `env` or `defaults`).
+`EngineSettings.mode` derives the models-root policy from it: a valid file means
+host mode and its `<cwd>/models` default, and host mode ignores the developer
+environment; everything else keeps the standalone project cache.
 """
 
 from __future__ import annotations
@@ -41,6 +47,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Final
 
+from . import models
 from .engines import (
     DEVICES,
     FILE_SOURCE,
@@ -50,8 +57,10 @@ from .engines import (
 
 log = logging.getLogger(__name__)
 
-SETTINGS_NAME: Final = "settings.json"
+SETTINGS_NAME: Final = "launch-settings.json"
 """The one relative path the worker reads, from its cwd (the data directory)."""
+MODELS_DIR_DEFAULT: Final = models.DEFAULT_MODELS_DIRNAME
+"""The `models_dir` default in a valid file (relative to the cwd); "" means it."""
 SCHEMA_VERSION: Final = 1
 MOD_ID: Final = "utsuwa.wake"
 """The manifest v2 `id`; a settings file for another mod is not ours."""
@@ -211,8 +220,9 @@ def load_settings(
     """The worker's settings: the valid file's values, else the environment.
 
     Called once, before the engine starts. `cwd` is the package data directory
-    the host launches into; only `<cwd>/settings.json` is read. `source` on the
-    result says which input won, because the models root mode depends on it.
+    the host launches into; only `<cwd>/launch-settings.json` is read. `source`
+    on the result says which input won, because the models root mode depends on
+    it.
     """
     values = read_file(Path(cwd) / SETTINGS_NAME)
     if values is None:
@@ -234,6 +244,6 @@ def load_settings(
         phrase=phrase,
         dev_wav=values.get("dev_wav_path") or None,
         handoff=values.get("handoff", defaults.handoff),
-        models_dir=values.get("models_dir", defaults.models_dir),
+        models_dir=values.get("models_dir") or MODELS_DIR_DEFAULT,
         source=FILE_SOURCE,
     )

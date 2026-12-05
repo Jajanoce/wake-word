@@ -12,15 +12,16 @@ A model is usable only when every listed file exists with the pinned size and
 sha256. Extra files in the cache (download metadata, derived keyword files) are
 ignored; a missing or corrupt pinned file fails closed.
 
-The models root is an explicit input (ODD T8a): the worker passes
-`settings.json`'s `models_dir` resolved against its cwd. With no setting,
-`WAKE_MODELS_DIR` (the developer fallback) and then `HF_HOME`'s sibling still
-apply. What remains is decided by the **mode**, never by directory existence:
-a valid host `settings.json` puts the worker in host mode and its default root
-is `<cwd>/models` (whether or not that directory exists yet, so a missing model
-fails closed on a named path); every other launch -- no file, an invalid file,
-or an environment/standalone launch -- keeps the project cache default the
-standalone worker has always used, even next to an empty `<cwd>/models`.
+The models root is an explicit input (ODD T8a/T9): the worker passes
+`launch-settings.json`'s `models_dir` resolved against its cwd. With no setting,
+the **mode** decides: a valid host file puts the worker in host mode, whose
+default root is `<cwd>/models` (whether or not that directory exists yet, so a
+missing model fails closed on a named path) and which **ignores**
+`WAKE_MODELS_DIR` and `HF_HOME` (the host launches with an empty environment).
+Every other launch -- no file, an invalid file, the fetch CLI, or an
+environment/standalone launch -- keeps the standalone precedence
+`WAKE_MODELS_DIR` > `HF_HOME`'s sibling > the project cache, even next to an
+empty `<cwd>/models`.
 Nothing here needs `HOME`, `PATH`, `TMPDIR` or any `XDG_*` variable: every path
 is absolute or relative to the given cwd, which is why the worker starts under
 an empty environment.
@@ -47,10 +48,14 @@ PROJECT_CACHE: Final = Path(__file__).resolve().parents[5] / ".build-cache" / "w
 """The project's SSD cache root: the standalone models fallback, the bench corpus."""
 
 HOST_MODE: Final = "host"
-"""A valid host `settings.json` was loaded: the default root is `<cwd>/models`."""
+"""A valid host `launch-settings.json` was loaded: the root is the setting or
+`<cwd>/models`, and the developer environment is ignored."""
 STANDALONE_MODE: Final = "standalone"
 """No valid settings file: the project cache stays the default standalone root."""
 MODES: Final = (HOST_MODE, STANDALONE_MODE)
+
+DEFAULT_MODELS_DIRNAME: Final = "models"
+"""The `models_dir` default in a valid file and the host root's name under cwd."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,29 +196,35 @@ def resolve_root(
     cwd: str | Path | None = None,
     mode: str = STANDALONE_MODE,
 ) -> Path:
-    """The models root: the setting, `WAKE_MODELS_DIR`, `HF_HOME`, then the mode.
+    """The models root: the setting, the mode, then the standalone variables.
 
     A relative value resolves against `cwd` (the worker's data directory), never
-    against an environment variable. The last fallback is the mode, not a
-    directory check: `host` (a valid `settings.json` was loaded) is `<cwd>/models`
-    whether or not it exists, so a missing model fails closed on that named path;
-    `standalone` (no file, an invalid file, or the fetch CLI) is the project cache
-    the standalone worker always used, even next to an empty `<cwd>/models`.
+    against an environment variable. In `host` mode (a valid
+    `launch-settings.json` was loaded) the setting wins, an empty one means
+    `<cwd>/models`, and `WAKE_MODELS_DIR`/`HF_HOME` are ignored: the host
+    launches with an empty environment and its file is the only settings source.
+    In `standalone` mode (no file, an invalid file, or the fetch CLI) the
+    precedence is unchanged: `WAKE_MODELS_DIR`, then the `models` sibling of
+    `HF_HOME`, then the project cache the standalone worker always used.
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {', '.join(MODES)}; got {mode!r}")
-    source = os.environ if environ is None else environ
     base = Path.cwd() if cwd is None else Path(cwd)
-    value = str(models_dir or source.get("WAKE_MODELS_DIR") or "")
-    if value:
+
+    def under_base(value: str) -> Path:
         path = Path(value).expanduser()
         return path if path.is_absolute() else base / path
-    hf_home = source.get("HF_HOME")
-    if hf_home:
-        return Path(hf_home).expanduser().parent / "models"
+
+    if models_dir:
+        return under_base(str(models_dir))
     if mode == HOST_MODE:
-        return base / "models"
-    return PROJECT_CACHE / "models"
+        return under_base(DEFAULT_MODELS_DIRNAME)
+    source = os.environ if environ is None else environ
+    if value := source.get("WAKE_MODELS_DIR"):
+        return under_base(value)
+    if hf_home := source.get("HF_HOME"):
+        return Path(hf_home).expanduser().parent / DEFAULT_MODELS_DIRNAME
+    return PROJECT_CACHE / DEFAULT_MODELS_DIRNAME
 
 
 def model_dir(spec: ModelSpec, root: str | Path | None = None) -> Path:

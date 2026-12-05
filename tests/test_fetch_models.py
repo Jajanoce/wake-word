@@ -167,3 +167,19 @@ def test_the_fetch_destination_is_the_project_cache_for_a_standalone_cwd(
     spec, _ = make_spec()
 
     assert models.model_dir(spec) == models.PROJECT_CACHE / "models" / "fake"
+
+
+def test_the_fetch_destination_ignores_a_launch_settings_file(tmp_path, monkeypatch):
+    """The CLI is a standalone launch: host settings never redirect a fetch."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "launch-settings.json").write_text(
+        '{"schemaVersion": 1, "modId": "utsuwa.wake", '
+        '"values": {"models_dir": "data-models"}}',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("WAKE_MODELS_DIR", raising=False)
+    monkeypatch.delenv("HF_HOME", raising=False)
+    spec, _ = make_spec()
+
+    assert models.model_dir(spec) == models.PROJECT_CACHE / "models" / "fake"
+    assert not (tmp_path / "data-models").exists()
