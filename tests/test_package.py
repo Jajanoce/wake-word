@@ -26,10 +26,12 @@ import pytest
 
 import synth
 from wake_worker import protocol as p
+from wake_worker.settings import MODELS_DIR_DEFAULT
 
 PROJECT_ROOT: Final = Path(__file__).resolve().parents[1]
 PACKAGE_SOURCE: Final = PROJECT_ROOT / "src" / "wake_worker" / "package"
 TEMPLATE: Final = PACKAGE_SOURCE / "manifest.template.json"
+README: Final = PROJECT_ROOT / "README.md"
 BUILDER: Final = PACKAGE_SOURCE / "build_dev_package.py"
 MOD_ID: Final = "utsuwa.wake"
 CAPABILITIES: Final = ["audio.frames", "conversation.intent", "status.publish"]
@@ -54,7 +56,7 @@ SETTINGS: Final[dict[str, dict[str, Any]]] = {
     "device": {"type": "enum", "values": ["auto", "cpu", "cuda"], "default": "auto"},
     "handoff": {"type": "boolean", "default": True},
     "dev_wav_path": {"type": "string", "maxLength": 2048, "default": ""},
-    "models_dir": {"type": "string", "maxLength": 2048, "default": ""},
+    "models_dir": {"type": "string", "maxLength": 2048, "default": "models"},
 }
 SEMVER: Final = re.compile(r"^\d+\.\d+\.\d+$")
 DIGEST: Final = re.compile(r"^[0-9a-f]{64}$")
@@ -132,9 +134,25 @@ def test_the_template_declares_exactly_the_supported_settings():
     settings = load_template()["settings"]
 
     assert settings == SETTINGS
+    assert settings["models_dir"]["default"] == MODELS_DIR_DEFAULT == "models"
     assert "energy" not in settings["engine"]["values"], "test-only, never advertised"
     for name, shape in settings.items():
         assert shape_problem(name, shape, shape["default"]) is None
+
+
+def developer_package_section() -> str:
+    text = README.read_text(encoding="utf-8")
+    start = text.index("## Developer test package")
+    return text[start : text.index("\n## ", start + 1)]
+
+
+def test_the_developer_package_section_documents_settings_and_models():
+    section = developer_package_section()
+
+    assert "launch-settings.json" in section
+    assert "models_dir" in section and '"models"' in section
+    assert "never downloads" in section
+    assert "purge" in section.lower()
 
 
 # --- the build ------------------------------------------------------------
@@ -365,7 +383,7 @@ def test_a_first_build_interrupted_during_publish_leaves_no_package(
 
 def write_settings(data_dir: Path, values: dict[str, Any]) -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
-    (data_dir / "settings.json").write_text(
+    (data_dir / "launch-settings.json").write_text(
         json.dumps({"schemaVersion": 1, "modId": MOD_ID, "values": values}),
         encoding="utf-8",
     )
@@ -418,7 +436,7 @@ def test_the_entry_completes_the_handshake_with_an_empty_environment(tmp_path):
 
     assert b"engine=energy" in stderr
     assert b"Traceback" not in stderr
-    assert sorted(path.name for path in data_dir.iterdir()) == ["settings.json"]
+    assert sorted(path.name for path in data_dir.iterdir()) == ["launch-settings.json"]
 
 
 def test_the_entry_never_imports_a_shadow_module_from_the_data_directory(tmp_path):

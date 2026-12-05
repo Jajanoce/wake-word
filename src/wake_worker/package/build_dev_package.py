@@ -8,8 +8,9 @@ Generates one package directory under `<repo>/.build-cache/wake/package/utsuwa.w
 | `run.sh` | the executable entry: `#!/bin/sh`, `PYTHONPATH=<abs src> exec <abs python> -P -m wake_worker` |
 
 The entry is what the host launches: no shell, `argv[0]` only, an **empty**
-environment (no `PATH`, no `HOME`) and the package data directory as cwd. It is
-plain `sh` because `/bin/sh` is absolute; the interpreter and the module path are
+environment (no `PATH`, no `HOME`) and the package data directory as cwd. The
+host writes `launch-settings.json` into that cwd before every launch; the package
+itself carries no settings. It is plain `sh` because `/bin/sh` is absolute; the interpreter and the module path are
 baked in as absolute paths of this machine, so the package is **not relocatable**
 and is **not distributable**. Shipping the Python runtime is still the open owner
 decision D-W3. `-P` (python >= 3.11) keeps the data directory off `sys.path`, so

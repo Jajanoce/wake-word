@@ -20,6 +20,6 @@
     "device": {"type": "enum", "values": ["auto", "cpu", "cuda"], "default": "auto"},
     "handoff": {"type": "boolean", "default": true},
     "dev_wav_path": {"type": "string", "maxLength": 2048, "default": ""},
-    "models_dir": {"type": "string", "maxLength": 2048, "default": ""}
+    "models_dir": {"type": "string", "maxLength": 2048, "default": "models"}
   }
 }
