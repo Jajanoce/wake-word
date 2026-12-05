@@ -76,23 +76,27 @@ runs inside lease handling, `close()` runs before `lease_released`, and `pause`,
 the settings never imports `sounddevice` and never touches a device.
 
 - `device` `""` or `"default"` selects PortAudio's default input. Any other value
-  is resolved exactly (case-insensitive) against the full device list first; an
-  exact output-only name is rejected with a `SourceError` instead of falling
-  through to a substring match (e.g. `HDMI Output` never opens `Monitor of HDMI
-  Output`). Only when no exact name exists is a case-insensitive substring tried
-  among input-capable devices. Ambiguous or no match is a `SourceError`; integer
-  indexes are not accepted because the frozen seam carries a name (at most 128
-  bytes). Open question for the host: it must send PortAudio device NAMES.
+  is resolved in this order: a literal exact-name match among input-capable
+  devices wins first (an output with the same name does not make that input
+  ambiguous); a name whose only exact match is output-only is rejected with a
+  `SourceError` (e.g. `HDMI Output` never opens `Monitor of HDMI Output`); then a
+  case-insensitive exact match among inputs (ambiguity is decided only here);
+  then a case-insensitive substring among inputs. Ambiguous or no match is a
+  `SourceError`; integer indexes are not accepted because the frozen seam
+  carries a name (at most 128 bytes). Open question for the host: it must send
+  PortAudio device NAMES.
 - The stream is callback-driven: PortAudio's thread pushes copied, mono
   `float32`, 16 kHz, 512-sample blocks into a bounded deque (32 blocks, about
-  1 s). A full queue drops the oldest block and logs one stderr line per
-  overflow burst. `read()` waits at most `read_timeout_s` (default 50 ms) for a
-  block and otherwise returns `None` ("no block yet"). The microphone is a
-  non-finite source (`FrameSource.finite = False`), so the worker keeps the
-  stream open, drains host messages and reads again; a finite source such as
-  the developer WAV keeps the old rule that `None` means the stream ended. If
-  no block arrives for `stall_timeout_s` (default 3 s; the startup grace is the
-  same), `read()` raises `SourceError("audio stalled ...")` and the worker
+  1 s). A full queue drops the oldest block; the callback only counts the
+  overflow burst and the next `read()` emits one stderr line per burst, so the
+  realtime thread never touches logging. `read()` waits at most
+  `read_timeout_s` (default 50 ms) for a block and otherwise returns `None` ("no
+  block yet"). The microphone is a non-finite source (`FrameSource.finite =
+  False`), so the worker keeps the stream open, drains host messages and reads
+  again; a finite source such as the developer WAV keeps the old rule that
+  `None` means the stream ended. If no block arrives for `stall_timeout_s`
+  (default 3 s; the startup grace is the same and starts when the stream
+  starts), `read()` raises `SourceError("audio stalled ...")` and the worker
   answers `error{E_AUDIO_DEVICE}` before pausing. `close()` aborts the stream
   without waiting for buffered audio, clears the queue and is idempotent; a
   later `open()` starts empty.
@@ -113,8 +117,8 @@ a fake `sounddevice` through `sys.path`. The owner-only check is
 `tests/test_mic_hardware.py`, skipped unless `WAKE_TEST_MIC=1` (marker
 `hardware`); it opens the default input first in a fresh process with
 `XDG_RUNTIME_DIR` removed from the environment, and only then lists the devices
-and records about one second from the default input. Physical validation P-A12
-stays with the owner.
+and collects 31 non-`None` blocks under an overall deadline (a transient `None`
+is normal for a live source). Physical validation P-A12 stays with the owner.
 
 ### The settings file (`launch-settings.json`, T8a/T9)
 
@@ -252,10 +256,11 @@ so retrying it without a change cannot succeed.
 v0 limitations, all deliberate:
 
 - The microphone is lease-bound and name-addressed: the lease's `device` must
-  match a PortAudio input name (exact first, then case-insensitive substring
-  among inputs; an exact output-only name is rejected); numeric device indexes
-  are not accepted. The real-voice/microphone room check (P-A12) stays with the
-  owner; the automated suite uses the fake backend only.
+  match a PortAudio input name (literal exact input first, then a rejected
+  output-only exact name, then a case-insensitive exact input, then a
+  case-insensitive substring among inputs); numeric device indexes are not
+  accepted. The real-voice/microphone room check (P-A12) stays with the owner;
+  the automated suite uses the fake backend only.
 - Distribution is open: the developer package below bakes absolute interpreter
   paths and is not relocatable (D-W3).
 - Transcription runs synchronously inside the single loop, so a slow ASR engine

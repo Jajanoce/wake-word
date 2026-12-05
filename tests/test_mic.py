@@ -22,6 +22,7 @@ import pytest
 import fake_sounddevice
 import wake_worker
 from fake_host import FakeHost
+from wake_worker import mic as mic_module
 from wake_worker.mic import MicUnavailable, MicrophoneSource, validated_runtime_dir
 from wake_worker.sources import BLOCK_SAMPLES, SAMPLE_RATE, SourceError
 from wake_worker.worker import Worker, WorkerConfig
@@ -34,6 +35,14 @@ DEVICES = [
     {"index": 0, "name": "USB Microphone", "max_input_channels": 1},
     {"index": 1, "name": "Built-in Audio Analog Stereo", "max_input_channels": 2},
     {"index": 2, "name": "USB Audio Input", "max_input_channels": 1},
+    {"index": 3, "name": "HDMI Output", "max_input_channels": 0},
+    {"index": 4, "name": "Monitor of HDMI Output", "max_input_channels": 2},
+]
+
+COLLIDING_DEVICES = [
+    {"index": 0, "name": "USB Mic", "max_input_channels": 1},
+    {"index": 1, "name": "USB MIC", "max_input_channels": 1},
+    {"index": 2, "name": "USB Mic", "max_input_channels": 0},
     {"index": 3, "name": "HDMI Output", "max_input_channels": 0},
     {"index": 4, "name": "Monitor of HDMI Output", "max_input_channels": 2},
 ]
@@ -184,6 +193,26 @@ def test_open_sets_the_runtime_dir_before_the_import_and_opens_one_callback_stre
         source.close()
 
 
+def test_the_stall_grace_starts_when_the_stream_starts_not_before(
+    runtime_dir, tmp_path, monkeypatch
+):
+    control = fake_sounddevice.install(monkeypatch, tmp_path)
+    clock = [100.0]
+    control.start_hook = lambda: clock.__setitem__(0, 110.0)  # a slow open
+    source = MicrophoneSource(
+        "default",
+        read_timeout_s=0.01,
+        stall_timeout_s=3.0,
+        clock=lambda: clock[0],
+    )
+
+    source.open()
+    try:
+        assert source.read() is None, "a slow open must not consume the grace"
+    finally:
+        source.close()
+
+
 def test_one_stream_per_open_and_close_is_idempotent(tmp_path, monkeypatch, runtime_dir):
     control = fake_sounddevice.install(monkeypatch, tmp_path)
     events: list[str] = []
@@ -264,7 +293,91 @@ def test_an_unusable_device_name_fails_without_opening_a_stream(
     assert control.streams == []
 
 
-def test_a_portaudio_overflow_logs_one_line_per_burst(
+@pytest.mark.parametrize(
+    ("device", "expected"),
+    [
+        ("USB Mic", 0),  # literal input wins over "USB MIC" and the output
+        ("USB MIC", 1),
+    ],
+)
+def test_a_literal_input_name_wins_before_case_folding(
+    device, expected, tmp_path, monkeypatch, runtime_dir
+):
+    control = fake_sounddevice.install(monkeypatch, tmp_path)
+    control.devices = list(COLLIDING_DEVICES)
+    source = MicrophoneSource(device)
+
+    source.open()
+    try:
+        assert control.streams[-1].kwargs["device"] == expected
+    finally:
+        source.close()
+
+
+def test_an_output_with_the_input_name_does_not_make_it_ambiguous(
+    tmp_path, monkeypatch, runtime_dir
+):
+    control = fake_sounddevice.install(monkeypatch, tmp_path)
+    control.devices = [
+        {"index": 0, "name": "USB Mic", "max_input_channels": 1},
+        {"index": 1, "name": "USB Mic", "max_input_channels": 0},
+    ]
+    source = MicrophoneSource("USB Mic")
+
+    source.open()
+    try:
+        assert control.streams[-1].kwargs["device"] == 0
+    finally:
+        source.close()
+
+
+def test_a_case_insensitive_exact_match_among_inputs_is_ambiguous(
+    tmp_path, monkeypatch, runtime_dir
+):
+    control = fake_sounddevice.install(monkeypatch, tmp_path)
+    control.devices = list(COLLIDING_DEVICES)
+    source = MicrophoneSource("usb mic")
+
+    with pytest.raises(SourceError, match="ambiguous") as caught:
+        source.open()
+
+    message = str(caught.value)
+    assert "0:USB Mic" in message and "1:USB MIC" in message
+    assert "2:" not in message, "the output is not an input candidate"
+    assert control.streams == []
+
+
+def test_an_output_only_exact_name_is_rejected_before_any_substring(
+    tmp_path, monkeypatch, runtime_dir
+):
+    control = fake_sounddevice.install(monkeypatch, tmp_path)
+    control.devices = list(COLLIDING_DEVICES)
+
+    for device in ("HDMI Output", "hdmi output"):
+        with pytest.raises(SourceError, match="not an input"):
+            MicrophoneSource(device).open()
+
+    assert control.streams == []
+
+
+def test_a_case_insensitive_input_is_used_when_a_literal_output_exists(
+    tmp_path, monkeypatch, runtime_dir
+):
+    control = fake_sounddevice.install(monkeypatch, tmp_path)
+    control.devices = [
+        {"index": 0, "name": "USB MIC", "max_input_channels": 1},
+        {"index": 1, "name": "usb mic", "max_input_channels": 0},
+    ]
+    source = MicrophoneSource("usb mic")
+
+    source.open()
+    try:
+        assert control.streams[-1].kwargs["device"] == 0
+    finally:
+        source.close()
+
+
+def test_a_portaudio_overflow_logs_one_line_on_read_not_in_the_callback(
     runtime_dir, tmp_path, monkeypatch, caplog
 ):
     control = fake_sounddevice.install(monkeypatch, tmp_path)
@@ -281,15 +394,68 @@ def test_a_portaudio_overflow_logs_one_line_per_burst(
         with caplog.at_level(logging.WARNING, logger="wake_worker.mic"):
             control.overflow_next = True
             assert stream.pump() is True  # overflow burst starts
-            assert stream.pump() is True  # still the same burst: no second line
+            assert stream.pump() is True  # still the same burst
             assert stream.pump() is True  # a clean callback ends the burst
+            assert not [r for r in caplog.records if "overflow" in r.getMessage()]
+            assert np.all(source.read() == np.float32(0.1))  # the read reports it
         overflows = [record for record in caplog.records if "overflow" in record.getMessage()]
         assert len(overflows) == 1
-        assert np.all(source.read() == np.float32(0.1))
         assert np.all(source.read() == np.float32(0.2))
         assert np.all(source.read() == np.float32(0.3))
     finally:
         source.close()
+
+
+def test_each_overflow_burst_gets_its_own_line_even_before_a_read(
+    runtime_dir, tmp_path, monkeypatch, caplog
+):
+    control = fake_sounddevice.install(monkeypatch, tmp_path)
+    control.blocks = [np.full(BLOCK_SAMPLES, 0.5, dtype=np.float32)]
+    source = MicrophoneSource("default")
+
+    source.open()
+    try:
+        stream = control.streams[0]
+        control.overflow_next = True
+        assert stream.pump() is True  # burst one
+        assert stream.pump() is True  # a clean callback ends burst one
+        control.overflow_next = True
+        assert stream.pump() is True  # burst two
+        with caplog.at_level(logging.WARNING, logger="wake_worker.mic"):
+            assert np.all(source.read() == np.float32(0.5))
+        overflows = [record for record in caplog.records if "overflow" in record.getMessage()]
+        assert len(overflows) == 2
+    finally:
+        source.close()
+
+
+def test_the_callback_records_an_overflow_without_touching_logging(
+    runtime_dir, tmp_path, monkeypatch
+):
+    control = fake_sounddevice.install(monkeypatch, tmp_path)
+    control.blocks = [np.full(BLOCK_SAMPLES, 0.7, dtype=np.float32)]
+    control.overflow_next = True
+    calls: list[str] = []
+    in_callback = [True]
+
+    def warning(message: str, *args: object, **kwargs: object) -> None:
+        if in_callback[0]:
+            raise AssertionError("logging ran on the PortAudio callback thread")
+        calls.append(message)
+
+    monkeypatch.setattr(mic_module.log, "warning", warning)
+    source = MicrophoneSource("default")
+
+    source.open()
+    try:
+        assert control.streams[0].pump() is True  # must not log or record an error
+        assert calls == []
+        in_callback[0] = False
+        assert np.all(source.read() == np.float32(0.7))
+    finally:
+        source.close()
+    assert len(calls) == 1
+    assert "overflow" in calls[0]
 
 
 def test_a_full_queue_drops_the_oldest_block_and_logs_one_line_per_burst(
@@ -309,13 +475,16 @@ def test_a_full_queue_drops_the_oldest_block_and_logs_one_line_per_burst(
             assert stream.pump() is True
             assert stream.pump() is True  # drops 0.1, starts a burst
             assert stream.pump() is True  # still the burst: no second line
-        assert np.all(source.read() == np.float32(0.3))
+            assert not [r for r in caplog.records if "overflow" in r.getMessage()]
+            assert np.all(source.read() == np.float32(0.3))
+        overflows = [record for record in caplog.records if "overflow" in record.getMessage()]
+        assert len(overflows) == 1
         assert stream.pump() is True  # a clean block ends the burst
+        assert stream.pump() is True  # drops 0.3, a new burst
         with caplog.at_level(logging.WARNING, logger="wake_worker.mic"):
-            assert stream.pump() is True  # drops 0.3, a new burst
+            assert np.all(source.read() == np.float32(0.5))
         overflows = [record for record in caplog.records if "overflow" in record.getMessage()]
         assert len(overflows) == 2
-        assert np.all(source.read() == np.float32(0.5))
     finally:
         source.close()
 
@@ -348,6 +517,37 @@ def test_a_callback_failure_becomes_a_source_error(
         assert control.streams[0].pump() is True
         with pytest.raises(SourceError, match="callback failed"):
             source.read()
+    finally:
+        source.close()
+
+
+def test_a_stale_callback_error_cannot_poison_a_reopened_stream(
+    runtime_dir, tmp_path, monkeypatch
+):
+    control = fake_sounddevice.install(monkeypatch, tmp_path)
+    control.blocks = [np.full(BLOCK_SAMPLES, 0.25, dtype=np.float32)]
+    source = MicrophoneSource("default")
+    source.open()
+    stale_callback = control.streams[0].callback
+    assert callable(stale_callback)
+    reopened = [False]
+
+    class ReopenButFail:
+        def __array__(self, dtype: object = None, copy: object = None) -> object:
+            if not reopened[0]:
+                reopened[0] = True
+                source.close()  # the old generation dies here
+                source.open()
+            raise TypeError("the stale callback buffer is unusable")
+
+    try:
+        # A callback from the old stream fails while a new stream is current.
+        stale_callback(
+            ReopenButFail(), BLOCK_SAMPLES, None, fake_sounddevice.Status()
+        )
+        assert reopened[0] is True
+        assert control.streams[-1].pump() is True
+        assert np.all(source.read() == np.float32(0.25))
     finally:
         source.close()
 

@@ -104,10 +104,11 @@ class MicrophoneSource:
     """16 kHz mono float32 from the PortAudio input device the lease names.
 
     The lease carries a device name: `""`/`"default"` mean the PortAudio default
-    input, any other name is resolved exactly against the full device list first
-    (an exact output-only device is rejected) and only then by a case-insensitive
-    substring among input-capable devices. Integer device indexes are not
-    accepted: the seam carries a name.
+    input. Anything else resolves a literal exact-name input first, then rejects
+    a name whose only exact match is output-only, then takes a case-insensitive
+    exact match among input-capable devices, and only then a case-insensitive
+    substring among them. Integer device indexes are not accepted: the seam
+    carries a name.
 
     PortAudio's thread pushes copied 512-sample blocks into a bounded deque.
     `read()` waits at most `read_timeout_s` for one and otherwise returns `None`
@@ -146,6 +147,7 @@ class MicrophoneSource:
         self._last_block_at = 0.0
         self._callback_error: BaseException | None = None
         self._overflowing = False
+        self._overflow_bursts = 0
 
     @property
     def device(self) -> str:
@@ -175,7 +177,7 @@ class MicrophoneSource:
             self._blocks.clear()
             self._callback_error = None
             self._overflowing = False
-            self._last_block_at = self._clock()
+            self._overflow_bursts = 0
 
         def callback(
             indata: Any, frames: int, time_info: Any, status: Any
@@ -195,12 +197,18 @@ class MicrophoneSource:
             with self._condition:
                 self._stream = stream
             stream.start()
+            with self._condition:
+                # The startup grace starts when PortAudio can actually deliver
+                # blocks, not before a potentially slow device open.
+                self._last_block_at = self._clock()
         except Exception as exc:  # noqa: BLE001 - PortAudio reports open errors here
             with self._condition:
                 self._stream = None
                 self._generation += 1
                 self._blocks.clear()
                 self._callback_error = None
+                self._overflowing = False
+                self._overflow_bursts = 0
             if stream is not None:
                 _shutdown_stream(stream)
             raise SourceError(
@@ -217,7 +225,6 @@ class MicrophoneSource:
                 data = data[:, 0]
             block = _fit_block(data.reshape(-1))
             overflowed = bool(getattr(status, "input_overflow", False))
-            log_overflow = False
             with self._condition:
                 if generation != self._generation or self._stream is None:
                     return
@@ -229,43 +236,55 @@ class MicrophoneSource:
                 if overflowed or dropped:
                     if not self._overflowing:
                         self._overflowing = True
-                        log_overflow = True
+                        # Recorded only; read() writes the stderr line so the
+                        # callback never touches logging or blocks in PortAudio.
+                        self._overflow_bursts += 1
                 else:
                     self._overflowing = False
                 self._condition.notify()
-            if log_overflow:
-                log.warning(
-                    "%s: input overflow, audio blocks were dropped", self._label()
-                )
         except Exception as exc:  # noqa: BLE001 - never raise into PortAudio
             with self._condition:
+                # A callback that outlived its stream (close/reopen happened
+                # while it was copying) must not poison the current generation.
+                if generation != self._generation or self._stream is None:
+                    return
                 if self._callback_error is None:
                     self._callback_error = exc
                 self._condition.notify()
 
     def read(self) -> np.ndarray | None:
-        with self._condition:
-            if self._stream is None:
-                raise SourceError("read() on a closed source")
-            deadline = time.monotonic() + self._read_timeout_s
-            while not self._blocks and self._callback_error is None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._condition.wait(remaining)
-            if self._callback_error is not None:
-                error, self._callback_error = self._callback_error, None
-                raise SourceError(
-                    f"{self._label()}: microphone callback failed: {error}"
-                ) from error
-            if self._blocks:
-                return self._blocks.popleft()
-            stalled_for = self._clock() - self._last_block_at
-            if stalled_for >= self._stall_timeout_s:
-                raise SourceError(
-                    f"{self._label()}: audio stalled: no block for {stalled_for:.1f} s"
+        overflow_bursts = 0
+        try:
+            with self._condition:
+                if self._stream is None:
+                    raise SourceError("read() on a closed source")
+                deadline = time.monotonic() + self._read_timeout_s
+                while not self._blocks and self._callback_error is None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._condition.wait(remaining)
+                overflow_bursts, self._overflow_bursts = self._overflow_bursts, 0
+                if self._callback_error is not None:
+                    error, self._callback_error = self._callback_error, None
+                    raise SourceError(
+                        f"{self._label()}: microphone callback failed: {error}"
+                    ) from error
+                if self._blocks:
+                    return self._blocks.popleft()
+                stalled_for = self._clock() - self._last_block_at
+                if stalled_for >= self._stall_timeout_s:
+                    raise SourceError(
+                        f"{self._label()}: audio stalled: no block for "
+                        f"{stalled_for:.1f} s"
+                    )
+                return None
+        finally:
+            # On the worker thread, after the lock is released: one line per burst.
+            for _ in range(overflow_bursts):
+                log.warning(
+                    "%s: input overflow, audio blocks were dropped", self._label()
                 )
-            return None
 
     def close(self) -> None:
         with self._condition:
@@ -276,6 +295,7 @@ class MicrophoneSource:
             self._blocks.clear()
             self._callback_error = None
             self._overflowing = False
+            self._overflow_bursts = 0
             self._condition.notify_all()
         _shutdown_stream(stream)
 
@@ -307,25 +327,35 @@ def _select_device(sd: Any, device: str) -> int | None:
     if device in ("", DEFAULT_DEVICE):
         return None
     devices = _devices(sd)
+    inputs = [
+        entry for entry in devices if int(entry.get("max_input_channels", 0)) > 0
+    ]
+    literal = [entry for entry in inputs if str(entry.get("name", "")) == device]
+    if len(literal) == 1:
+        return int(literal[0]["index"])
+    if literal:
+        raise SourceError(f"microphone {device!r} is ambiguous: {_names(literal)}")
     wanted = device.casefold()
     exact = [
         entry for entry in devices if str(entry.get("name", "")).casefold() == wanted
     ]
-    if len(exact) > 1:
-        raise SourceError(f"microphone {device!r} is ambiguous: {_names(exact)}")
-    if exact:
-        entry = exact[0]
-        if int(entry.get("max_input_channels", 0)) <= 0:
-            # R1-001: an exact output-only name must not fall through to a
-            # substring match on some other device (e.g. its monitor source).
-            raise SourceError(
-                f"microphone {device!r} is not an input device "
-                "(max_input_channels=0)"
-            )
-        return int(entry["index"])
-    inputs = [
-        entry for entry in devices if int(entry.get("max_input_channels", 0)) > 0
+    if exact and not any(
+        int(entry.get("max_input_channels", 0)) > 0 for entry in exact
+    ):
+        # An exact output-only name must not fall through to a substring match
+        # on some other device (e.g. its monitor source).
+        raise SourceError(
+            f"microphone {device!r} is not an input device (max_input_channels=0)"
+        )
+    exact_inputs = [
+        entry for entry in inputs if str(entry.get("name", "")).casefold() == wanted
     ]
+    if len(exact_inputs) == 1:
+        return int(exact_inputs[0]["index"])
+    if exact_inputs:
+        raise SourceError(
+            f"microphone {device!r} is ambiguous: {_names(exact_inputs)}"
+        )
     partial = [
         entry
         for entry in inputs

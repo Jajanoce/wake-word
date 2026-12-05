@@ -17,6 +17,7 @@ hung audio server looks from the stream.
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
@@ -72,6 +73,8 @@ class Control:
     bad_data: bool = False
     """The next callback receives an object that fails indexing, like a broken driver."""
     open_error: Exception | None = None
+    start_hook: Callable[[], None] | None = None
+    """Runs at the end of `start()`; lets a test simulate a slow device open."""
     events: list[str] | None = None
     streams: list["FakeStream"] = field(default_factory=list)
     queries: int = 0
@@ -151,7 +154,10 @@ class FakeStream:
         if self.callback is None:
             raise PortAudioError("Callback must be provided for InputStream", -9998)
         self.started = True
-        _control().record("stream.start")
+        control = _control()
+        control.record("stream.start")
+        if control.start_hook is not None:
+            control.start_hook()
 
     def pump(self, frames: int = FRAMES) -> bool:
         """Fire the callback once; False when no callback is due (a stall)."""

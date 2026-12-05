@@ -30,16 +30,29 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 OPEN_AND_READ = """\
 import json
 import sys
+import time
 
 sys.path.insert(0, sys.argv[1])
 
 from wake_worker.mic import MicrophoneSource
 from wake_worker.sources import BLOCK_SAMPLES
 
+DEADLINE_S = 10.0
+WANTED = 31  # 31 * 32 ms ~= 1 s
+
 source = MicrophoneSource("default")
 source.open()
 try:
-    blocks = [source.read() for _ in range(31)]  # 31 * 32 ms ~= 1 s
+    deadline = time.monotonic() + DEADLINE_S
+    blocks = []
+    while len(blocks) < WANTED:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"only {len(blocks)} of {WANTED} blocks arrived in {DEADLINE_S} s"
+            )
+        block = source.read()
+        if block is not None:  # a transient None is normal for a live source
+            blocks.append(block)
 finally:
     source.close()
 print(
