@@ -5,14 +5,22 @@ revoke or an audio failure, so the real stream exists exactly while the host
 holds the microphone lease. Nothing here imports `sounddevice` (or touches
 PortAudio) until `open()`; building the object is inert.
 
-The host launches the worker with an empty environment, and PortAudio's PulseAudio
-backend needs `XDG_RUNTIME_DIR` to find the per-user server. The worker therefore
-derives `/run/user/<uid>` in-process and accepts it only when it is a real
-directory owned by the user with mode 0700 (an inherited value, in a standalone
-launch, is validated the same way). An invalid value fails the open with a named
-reason; there is no fallback to the system-mode server. The source sets the
-variable before the import because libpulse reads it when PortAudio initializes,
-not when the stream is created.
+PortAudio drives a callback on its own thread; the callback copies each block
+into a bounded queue and never blocks, so a stuck audio server can no longer
+freeze the worker's single loop inside a blocking `stream.read`. `read()` waits
+at most a short timeout for a block and otherwise returns `None` ("no block
+yet"): the source is non-finite, so the worker keeps the stream open, polls the
+host and reads again. A watchdog turns a long gap without any block into a
+`SourceError` the worker reports as `E_AUDIO_DEVICE`.
+
+The host launches the worker with an empty environment, and PortAudio's
+PulseAudio backend needs `XDG_RUNTIME_DIR` to find the per-user server. The
+worker therefore derives `/run/user/<uid>` in-process and accepts it only when
+it is a real directory owned by the user with mode 0700 (an inherited value, in
+a standalone launch, is validated the same way). An invalid value fails the
+open with a named reason; there is no fallback to the system-mode server. The
+source sets the variable before the import because libpulse reads it when
+PortAudio initializes, not when the stream is created.
 """
 
 from __future__ import annotations
@@ -21,7 +29,10 @@ import contextlib
 import logging
 import os
 import stat
-from collections.abc import Mapping
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Mapping
 from typing import Any, Final
 
 import numpy as np
@@ -36,6 +47,12 @@ DEFAULT_RUNTIME_BASE: Final = "/run/user"
 """Where systemd puts the per-user runtime directory: `<base>/<uid>`."""
 PRIVATE_MODE: Final = 0o700
 """The only accepted permission bits: the runtime directory is user-private."""
+READ_TIMEOUT_S: Final = 0.05
+"""The longest `read()` waits for the next callback block before yielding."""
+STALL_TIMEOUT_S: Final = 3.0
+"""No callback block for this long means a dead device, not a quiet room."""
+MAX_BUFFERED_BLOCKS: Final = 32
+"""About one second of audio; a full queue drops the oldest block."""
 
 
 class MicUnavailable(SourceError):
@@ -87,15 +104,48 @@ class MicrophoneSource:
     """16 kHz mono float32 from the PortAudio input device the lease names.
 
     The lease carries a device name: `""`/`"default"` mean the PortAudio default
-    input, anything else is an exact name first and then a case-insensitive
-    substring. Integer device indexes are not accepted: the seam carries a name.
+    input, any other name is resolved exactly against the full device list first
+    (an exact output-only device is rejected) and only then by a case-insensitive
+    substring among input-capable devices. Integer device indexes are not
+    accepted: the seam carries a name.
+
+    PortAudio's thread pushes copied 512-sample blocks into a bounded deque.
+    `read()` waits at most `read_timeout_s` for one and otherwise returns `None`
+    (the source is non-finite: the worker keeps polling and reading); if no block
+    arrives for `stall_timeout_s` (the startup grace is the same), `read()`
+    raises `SourceError` and the worker reports `E_AUDIO_DEVICE`.
     """
 
     name = "microphone"
+    finite = False
 
-    def __init__(self, device: str) -> None:
+    def __init__(
+        self,
+        device: str,
+        *,
+        read_timeout_s: float = READ_TIMEOUT_S,
+        stall_timeout_s: float = STALL_TIMEOUT_S,
+        max_blocks: int = MAX_BUFFERED_BLOCKS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if read_timeout_s <= 0:
+            raise ValueError("read_timeout_s must be positive")
+        if stall_timeout_s <= 0:
+            raise ValueError("stall_timeout_s must be positive")
+        if max_blocks < 1:
+            raise ValueError("max_blocks must be at least one")
         self._device = device
+        self._read_timeout_s = float(read_timeout_s)
+        self._stall_timeout_s = float(stall_timeout_s)
+        self._max_blocks = int(max_blocks)
+        self._clock = clock
         self._stream: Any = None
+        self._generation = 0
+        self._condition = threading.Condition()
+        self._blocks: deque[np.ndarray] = deque()
+        self._last_block_at = 0.0
+        self._callback_error: BaseException | None = None
+        self._overflowing = False
 
     @property
     def device(self) -> str:
@@ -119,6 +169,19 @@ class MicrophoneSource:
         except Exception as exc:  # noqa: BLE001 - a broken install is a source error
             raise SourceError(f"{self._label()}: cannot load sounddevice: {exc}") from exc
         selection = _select_device(sd, self._device)
+        with self._condition:
+            self._generation += 1
+            generation = self._generation
+            self._blocks.clear()
+            self._callback_error = None
+            self._overflowing = False
+            self._last_block_at = self._clock()
+
+        def callback(
+            indata: Any, frames: int, time_info: Any, status: Any
+        ) -> None:  # noqa: ARG001 - PortAudio's fixed callback signature
+            self._push(generation, indata, status)
+
         stream = None
         try:
             stream = sd.InputStream(
@@ -127,87 +190,165 @@ class MicrophoneSource:
                 channels=1,
                 dtype="float32",
                 blocksize=BLOCK_SAMPLES,
+                callback=callback,
             )
+            with self._condition:
+                self._stream = stream
             stream.start()
         except Exception as exc:  # noqa: BLE001 - PortAudio reports open errors here
+            with self._condition:
+                self._stream = None
+                self._generation += 1
+                self._blocks.clear()
+                self._callback_error = None
             if stream is not None:
-                with contextlib.suppress(Exception):
-                    stream.close()
+                _shutdown_stream(stream)
             raise SourceError(
                 f"{self._label()}: cannot open the microphone: {exc}"
             ) from exc
-        self._stream = stream
+
+    def _push(self, generation: int, indata: Any, status: Any) -> None:
+        """PortAudio's callback: copy the block, enqueue it, never block or raise."""
+        try:
+            if generation != self._generation:
+                return
+            data = np.array(indata, dtype=np.float32, copy=True)
+            if data.ndim > 1:
+                data = data[:, 0]
+            block = _fit_block(data.reshape(-1))
+            overflowed = bool(getattr(status, "input_overflow", False))
+            log_overflow = False
+            with self._condition:
+                if generation != self._generation or self._stream is None:
+                    return
+                self._last_block_at = self._clock()
+                dropped = len(self._blocks) >= self._max_blocks
+                if dropped:
+                    self._blocks.popleft()
+                self._blocks.append(block)
+                if overflowed or dropped:
+                    if not self._overflowing:
+                        self._overflowing = True
+                        log_overflow = True
+                else:
+                    self._overflowing = False
+                self._condition.notify()
+            if log_overflow:
+                log.warning(
+                    "%s: input overflow, audio blocks were dropped", self._label()
+                )
+        except Exception as exc:  # noqa: BLE001 - never raise into PortAudio
+            with self._condition:
+                if self._callback_error is None:
+                    self._callback_error = exc
+                self._condition.notify()
 
     def read(self) -> np.ndarray | None:
-        stream = self._stream
-        if stream is None:
-            raise SourceError("read() on a closed source")
-        try:
-            result = stream.read(BLOCK_SAMPLES)
-        except Exception as exc:  # noqa: BLE001 - a dead device is a source error
-            raise SourceError(f"{self._label()}: microphone read failed: {exc}") from exc
-        # sounddevice 0.5 returns (data, overflowed); keep the older shape working.
-        if isinstance(result, tuple):
-            block, overflowed = result
-        else:
-            block, overflowed = result, False
-        if overflowed:
-            log.warning("%s: input overflow, PortAudio dropped one block", self._label())
-        data = np.asarray(block, dtype=np.float32).reshape(-1)
-        if data.size == BLOCK_SAMPLES:
-            return data
-        padded = np.zeros(BLOCK_SAMPLES, dtype=np.float32)
-        padded[: min(data.size, BLOCK_SAMPLES)] = data[:BLOCK_SAMPLES]
-        return padded
+        with self._condition:
+            if self._stream is None:
+                raise SourceError("read() on a closed source")
+            deadline = time.monotonic() + self._read_timeout_s
+            while not self._blocks and self._callback_error is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._condition.wait(remaining)
+            if self._callback_error is not None:
+                error, self._callback_error = self._callback_error, None
+                raise SourceError(
+                    f"{self._label()}: microphone callback failed: {error}"
+                ) from error
+            if self._blocks:
+                return self._blocks.popleft()
+            stalled_for = self._clock() - self._last_block_at
+            if stalled_for >= self._stall_timeout_s:
+                raise SourceError(
+                    f"{self._label()}: audio stalled: no block for {stalled_for:.1f} s"
+                )
+            return None
 
     def close(self) -> None:
-        stream, self._stream = self._stream, None
-        if stream is None:
-            return
-        with contextlib.suppress(Exception):
-            stream.stop()  # an already stopped stream is not an error
-        try:
-            stream.close()
-        except Exception as exc:  # noqa: BLE001 - the stream must not leak
-            raise SourceError(
-                f"{self._label()}: cannot close the microphone: {exc}"
-            ) from exc
+        with self._condition:
+            stream, self._stream = self._stream, None
+            if stream is None:
+                return
+            self._generation += 1
+            self._blocks.clear()
+            self._callback_error = None
+            self._overflowing = False
+            self._condition.notify_all()
+        _shutdown_stream(stream)
+
+
+def _fit_block(data: np.ndarray) -> np.ndarray:
+    if data.size == BLOCK_SAMPLES:
+        return data
+    block = np.zeros(BLOCK_SAMPLES, dtype=np.float32)
+    block[: min(data.size, BLOCK_SAMPLES)] = data[:BLOCK_SAMPLES]
+    return block
+
+
+def _shutdown_stream(stream: Any) -> None:
+    """Abort without waiting for buffered audio; close must stay idempotent."""
+    abort = getattr(stream, "abort", None)
+    with contextlib.suppress(Exception):
+        if callable(abort):
+            abort(ignore_errors=True)
+        else:
+            stream.stop()
+    try:
+        stream.close(ignore_errors=True)
+    except Exception as exc:  # noqa: BLE001 - a stuck device must not leak the stream
+        log.warning("closing the microphone stream failed: %s", exc)
 
 
 def _select_device(sd: Any, device: str) -> int | None:
     """The PortAudio input index for a lease device name; None means default."""
     if device in ("", DEFAULT_DEVICE):
         return None
-    devices = _input_devices(sd)
-    exact = [entry for entry in devices if entry.get("name") == device]
-    if len(exact) == 1:
-        return int(exact[0]["index"])
-    if exact:
-        raise SourceError(f"microphone {device!r} is ambiguous: {_names(exact)}")
+    devices = _devices(sd)
     wanted = device.casefold()
+    exact = [
+        entry for entry in devices if str(entry.get("name", "")).casefold() == wanted
+    ]
+    if len(exact) > 1:
+        raise SourceError(f"microphone {device!r} is ambiguous: {_names(exact)}")
+    if exact:
+        entry = exact[0]
+        if int(entry.get("max_input_channels", 0)) <= 0:
+            # R1-001: an exact output-only name must not fall through to a
+            # substring match on some other device (e.g. its monitor source).
+            raise SourceError(
+                f"microphone {device!r} is not an input device "
+                "(max_input_channels=0)"
+            )
+        return int(entry["index"])
+    inputs = [
+        entry for entry in devices if int(entry.get("max_input_channels", 0)) > 0
+    ]
     partial = [
-        entry for entry in devices if wanted in str(entry.get("name", "")).casefold()
+        entry
+        for entry in inputs
+        if wanted in str(entry.get("name", "")).casefold()
     ]
     if len(partial) == 1:
         return int(partial[0]["index"])
     if partial:
         raise SourceError(f"microphone {device!r} is ambiguous: {_names(partial)}")
     raise SourceError(
-        f"microphone {device!r} not found; inputs: {_names(devices) or 'none'}"
+        f"microphone {device!r} not found; inputs: {_names(inputs) or 'none'}"
     )
 
 
-def _input_devices(sd: Any) -> list[dict[str, Any]]:
+def _devices(sd: Any) -> list[dict[str, Any]]:
     try:
         devices = sd.query_devices()
     except Exception as exc:  # noqa: BLE001 - no server or no backend
         raise SourceError(f"cannot list audio input devices: {exc}") from exc
-    return [
-        dict(entry)
-        for entry in devices
-        if int(entry.get("max_input_channels", 0)) > 0
-    ]
+    return [dict(entry) for entry in devices]
 
 
 def _names(devices: list[dict[str, Any]]) -> str:
-    return ", ".join(f"{entry.get('index', '?')}:{entry.get('name', '?')}" for entry in devices)
+    return ", ".join(
+        f"{entry.get('index', '?')}:{entry.get('name', '?')}" for entry in devices
+    )

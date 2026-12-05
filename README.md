@@ -76,12 +76,26 @@ runs inside lease handling, `close()` runs before `lease_released`, and `pause`,
 the settings never imports `sounddevice` and never touches a device.
 
 - `device` `""` or `"default"` selects PortAudio's default input. Any other value
-  is an exact device name first, then a case-insensitive substring; an ambiguous
-  name, no match, or an output-only device is a `SourceError`. Integer indexes
-  are not accepted: the frozen seam carries a name (at most 128 bytes).
-- The stream is blocking, mono `float32` at 16 kHz with 512-sample blocks, the
-  same geometry as every other source. An input overflow logs one stderr line and
-  the next block is read normally.
+  is resolved exactly (case-insensitive) against the full device list first; an
+  exact output-only name is rejected with a `SourceError` instead of falling
+  through to a substring match (e.g. `HDMI Output` never opens `Monitor of HDMI
+  Output`). Only when no exact name exists is a case-insensitive substring tried
+  among input-capable devices. Ambiguous or no match is a `SourceError`; integer
+  indexes are not accepted because the frozen seam carries a name (at most 128
+  bytes). Open question for the host: it must send PortAudio device NAMES.
+- The stream is callback-driven: PortAudio's thread pushes copied, mono
+  `float32`, 16 kHz, 512-sample blocks into a bounded deque (32 blocks, about
+  1 s). A full queue drops the oldest block and logs one stderr line per
+  overflow burst. `read()` waits at most `read_timeout_s` (default 50 ms) for a
+  block and otherwise returns `None` ("no block yet"). The microphone is a
+  non-finite source (`FrameSource.finite = False`), so the worker keeps the
+  stream open, drains host messages and reads again; a finite source such as
+  the developer WAV keeps the old rule that `None` means the stream ended. If
+  no block arrives for `stall_timeout_s` (default 3 s; the startup grace is the
+  same), `read()` raises `SourceError("audio stalled ...")` and the worker
+  answers `error{E_AUDIO_DEVICE}` before pausing. `close()` aborts the stream
+  without waiting for buffered audio, clears the queue and is idempotent; a
+  later `open()` starts empty.
 - `XDG_RUNTIME_DIR`: the host launches with an empty environment, and PortAudio's
   PulseAudio backend needs the per-user runtime directory to find the server. The
   worker derives `/run/user/<uid>` in-process, or validates an inherited value in
@@ -97,8 +111,10 @@ the settings never imports `sounddevice` and never touches a device.
 The automated suite never opens the real microphone: `tests/test_mic.py` injects
 a fake `sounddevice` through `sys.path`. The owner-only check is
 `tests/test_mic_hardware.py`, skipped unless `WAKE_TEST_MIC=1` (marker
-`hardware`); it lists the devices and records about one second from the default
-input. Physical validation P-A12 stays with the owner.
+`hardware`); it opens the default input first in a fresh process with
+`XDG_RUNTIME_DIR` removed from the environment, and only then lists the devices
+and records about one second from the default input. Physical validation P-A12
+stays with the owner.
 
 ### The settings file (`launch-settings.json`, T8a/T9)
 
@@ -236,9 +252,10 @@ so retrying it without a change cannot succeed.
 v0 limitations, all deliberate:
 
 - The microphone is lease-bound and name-addressed: the lease's `device` must
-  match a PortAudio input name (exact first, then case-insensitive substring);
-  numeric device indexes are not accepted. The real-voice/microphone room check
-  (P-A12) stays with the owner; the automated suite uses the fake backend only.
+  match a PortAudio input name (exact first, then case-insensitive substring
+  among inputs; an exact output-only name is rejected); numeric device indexes
+  are not accepted. The real-voice/microphone room check (P-A12) stays with the
+  owner; the automated suite uses the fake backend only.
 - Distribution is open: the developer package below bakes absolute interpreter
   paths and is not relocatable (D-W3).
 - Transcription runs synchronously inside the single loop, so a slow ASR engine
@@ -579,6 +596,7 @@ reason when `piper`, the voice or `ffmpeg` is missing.
   frames and sends every other write (including `print`) to stderr.
 - `src/wake_worker/sources.py` — 16 kHz mono float32 audio in 512-sample blocks:
   `SyntheticSource` for tests, `WavFileSource` for the developer-only E2E setting.
+  Both are finite (`finite = True`): `None` means the stream ended.
 - `src/wake_worker/detectors/` — the `Detector`/`Detection` seam, the test-only
   `EnergyDetector`, `KwsDetector` and `WhisperDetector` (sherpa-onnx and
   faster-whisper are imported only on construction).
