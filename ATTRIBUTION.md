@@ -45,11 +45,24 @@ faster-whisper`, `*.dist-info/METADATA`), not from upstream web pages.
 | sentencepiece | 0.2.2 | Apache-2.0 — `METADATA` `License-Expression: Apache-2.0` (no license file inside the wheel) | BPE tokenization for keyword lines |
 | tokenizers | 0.23.3 | Apache-2.0 — `METADATA` classifier `License :: OSI Approved :: Apache Software License` (no `License`/`License-Expression` field, no license file inside the wheel) | Whisper tokenizer |
 | numpy | 2.5.5 | BSD-3-Clause — `METADATA` license files | arrays everywhere |
+| sounddevice | 0.5.6 | MIT — `METADATA` `License-Expression: MIT`, `License-File: LICENSE` | the PortAudio input stream behind the lease-bound microphone source; binds the system library, which is not bundled |
+| cffi | 2.1.1 | MIT-0 — `METADATA` `License-Expression: MIT-0`, `License-File: LICENSE` | CFFI bindings pulled in by sounddevice |
+| pycparser | 3.12 | BSD-3-Clause — `METADATA` `License-Expression: BSD-3-Clause`, `License-File: LICENSE` | C parser used by CFFI |
 
 Transitive packages pulled in by those (`flatbuffers`, `protobuf`, `pyyaml`,
 `tqdm`, `httpx2`, `truststore`, `filelock`, `fsspec`, `hf-xet`, `click`, `h11`,
 `idna`, `anyio`, `typing-extensions`, `packaging`) are not listed per package yet;
 `uv.lock` pins them with their metadata.
+
+### PortAudio (system library, not redistributed)
+
+`sounddevice` 0.5.6 is only a Python binding: it loads the PortAudio shared
+library the host system provides (`/usr/lib/libportaudio.so.2`, Arch package
+`portaudio 1:19.7.0-4.1`, MIT). PortAudio is **not bundled, copied or
+redistributed** by this project; the wheel in `.venv` contains the binding and
+its CFFI dependency only. The microphone is opened only while the worker holds
+the host's lease, and only the owner-run `tests/test_mic_hardware.py` uses the
+real library.
 
 ### Silero VAD asset license
 
