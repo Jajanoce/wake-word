@@ -49,15 +49,22 @@ class ScriptedSource:
     Open and close are appended to a shared `events` log, so a test can prove the
     ordering of a close against a protocol message the host received. Reads never
     block for long, which keeps the worker's single loop responsive to a pause or
-    a revoke while it is listening.
+    a revoke while it is listening. `finite=False` models a live source: after
+    `stop()` every read returns `None` ("no block yet") without ending it.
     """
 
     name = "scripted"
 
     def __init__(
-        self, *, events: list[str] | None = None, open_error: Exception | None = None
+        self,
+        *,
+        events: list[str] | None = None,
+        open_error: Exception | None = None,
+        finite: bool = True,
     ) -> None:
         self.events: list[str] = [] if events is None else events
+        self.finite = finite
+        self.reads = 0
         self._open_error = open_error
         self._blocks: queue.Queue[np.ndarray] = queue.Queue()
         self._pending_error: Exception | None = None
@@ -83,6 +90,7 @@ class ScriptedSource:
     def read(self) -> np.ndarray | None:
         if not self._open:
             raise SourceError("read() on a closed source")
+        self.reads += 1
         if self._pending_error is not None:
             error, self._pending_error = self._pending_error, None
             raise error
@@ -131,9 +139,16 @@ class SourceRig:
     being empty is the observable proof that no stream was opened.
     """
 
-    def __init__(self, *, events: list[str] | None = None, fail_opens: int = 0) -> None:
+    def __init__(
+        self,
+        *,
+        events: list[str] | None = None,
+        fail_opens: int = 0,
+        finite: bool = True,
+    ) -> None:
         self.events: list[str] = [] if events is None else events
         self._fail_opens = fail_opens
+        self._finite = finite
         self.calls: list[str] = []
         self.sources: list[ScriptedSource] = []
 
@@ -142,7 +157,9 @@ class SourceRig:
         open_error: Exception | None = None
         if len(self.sources) < self._fail_opens:
             open_error = SourceError(f"cannot open {device}")
-        source = ScriptedSource(events=self.events, open_error=open_error)
+        source = ScriptedSource(
+            events=self.events, open_error=open_error, finite=self._finite
+        )
         self.sources.append(source)
         return source
 

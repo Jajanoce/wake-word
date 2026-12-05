@@ -1,10 +1,13 @@
 """The worker: seam v0 behind the transport layer (S7/S8).
 
-One thread, one loop, no background audio work. Each iteration drains the host
+One worker loop; the microphone source owns PortAudio's callback thread, which
+only copies blocks into a bounded queue. Each iteration drains the host
 messages that are already there, then reads exactly one audio block if a stream
 is open, so `ping` is answered in every state and a revoke is never stuck behind
 a block. Every timing decision uses the injected `clock`, which keeps tests
-deterministic.
+deterministic. A `None` from a finite source ends it (the developer WAV); from a
+live source it only means "no block yet", so the stream stays open and the next
+iteration reads again.
 
 Capture has two paths. The default handoff reuses the VAD segment that produced
 the last `wake_detected` (the detector consumed the whole utterance, so an
@@ -501,7 +504,13 @@ class Worker:
             self._fail_audio("E_AUDIO_DEVICE")
             return
         if block is None:
-            # A microphone never ends. The developer-only WAV source does: stay
+            if not source.finite:
+                # A live source has no end: None means no block was ready within
+                # its own timeout. Keep the stream and let the next loop iteration
+                # drain the host and read again; the source owns the stall
+                # watchdog.
+                return
+            # A finite source ended. The developer-only WAV source does: stay
             # open and stop reading, so the host's messages still flow.
             log.info("the audio source is exhausted; waiting for the host")
             self._source_exhausted = True

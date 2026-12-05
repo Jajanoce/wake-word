@@ -144,9 +144,12 @@ class Rig:
         transcriber: object | None = None,
         listener_factory: object | None = None,
         fail_opens: int = 0,
+        finite_sources: bool = True,
     ) -> None:
         self.host = FakeHost()
-        self.sources = SourceRig(events=self.host.events, fail_opens=fail_opens)
+        self.sources = SourceRig(
+            events=self.host.events, fail_opens=fail_opens, finite=finite_sources
+        )
         self.config = config if config is not None else CAPTURE_CONFIG
         self.clock = FakeClock()
         self.worker = Worker(
@@ -441,6 +444,58 @@ def test_revoke_closes_the_stream_before_releasing_within_one_second(rig_factory
     )
     assert rig.sources.last.is_open is False
     assert rig.sources.last.close_count == 1
+
+
+def test_a_non_finite_source_returning_none_keeps_the_stream_and_serves_messages(
+    rig_factory,
+):
+    rig = rig_factory(finite_sources=False)
+    rig.handshake()
+    rig.listen(1)
+    source = rig.sources.last
+    source.stop()  # every read is now None: no block yet, not the end
+
+    # Several consecutive Nones: nothing is sent and the stream stays open.
+    rig.host.expect_nothing(0.05)
+    assert source.is_open is True
+    assert source.close_count == 0
+    before = source.reads
+    assert before > 0
+
+    rig.host.ping(21)
+    assert rig.host.expect("pong")["nonce"] == 21
+    rig.host.expect_nothing(0.05)  # more iterations after the pong
+    assert source.reads > before, "the worker kept reading after a live None"
+
+    rig.host.revoke(1, reason="tts")
+    assert rig.host.expect("lease_released")["lease"] == 1
+    assert rig.host.expect("status")["state"] == "paused"
+    assert source.is_open is False
+    assert rig.host.events.index("source.close") < rig.host.events.index(
+        "recv:lease_released"
+    )
+
+
+def test_a_finite_source_returning_none_is_still_treated_as_exhausted(
+    rig_factory, caplog
+):
+    rig = rig_factory()
+    rig.handshake()
+    rig.listen(1)
+    source = rig.sources.last
+
+    with caplog.at_level(logging.INFO, logger="wake_worker.worker"):
+        source.stop()  # the WAV rule: None means the stream ended
+        for nonce in (11, 12):
+            rig.host.ping(nonce)
+            assert rig.host.expect("pong")["nonce"] == nonce
+
+    assert "exhausted" in caplog.text
+    assert source.is_open is True
+    after_end = source.reads
+    rig.host.ping(13)
+    assert rig.host.expect("pong")["nonce"] == 13
+    assert source.reads == after_end, "a finite source is not read after its end"
 
 
 def test_a_stale_revoke_is_discarded(rig_factory):

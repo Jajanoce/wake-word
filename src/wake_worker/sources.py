@@ -3,6 +3,8 @@
 Audio is mono float32 at 16 kHz everywhere, delivered in `BLOCK_SAMPLES` (32 ms)
 blocks. A source is opened only while the worker owns a lease, and reading a
 closed source is a programming error, so it raises instead of returning silence.
+A finite source returns `None` once it ends; a live source returns `None` when no
+block is ready yet, which the worker treats as "keep reading".
 
 `SyntheticSource` is the fake-host input; `WavFileSource` is the developer-only
 E2E path selected by a mod setting, never by default.
@@ -33,6 +35,12 @@ class FrameSource(Protocol):
     """One block-at-a-time input of 16 kHz mono float32 audio."""
 
     name: str
+    finite: bool
+    """True when `read()` returns None only after the last block (a file).
+
+    False for a live source (a microphone): there, None means "no block yet",
+    so the worker keeps the stream open and reads again on the next iteration.
+    """
 
     @property
     def is_open(self) -> bool:
@@ -42,7 +50,7 @@ class FrameSource(Protocol):
         """Acquire the stream; `SourceError` if it cannot be opened."""
 
     def read(self) -> np.ndarray | None:
-        """Return the next block, or None once the stream is exhausted."""
+        """Return the next block, or None when no block is ready or it ended."""
 
     def close(self) -> None:
         """Release the stream; idempotent."""
@@ -56,6 +64,7 @@ class SyntheticSource:
     """
 
     name = "synthetic"
+    finite = True
 
     def __init__(self, samples: np.ndarray) -> None:
         buffer = np.asarray(samples, dtype=np.float32)
@@ -103,6 +112,7 @@ class WavFileSource:
     """
 
     name = "wav"
+    finite = True
 
     def __init__(self, path: str | Path) -> None:
         self._path = Path(path)

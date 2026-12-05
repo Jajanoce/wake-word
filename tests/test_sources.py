@@ -46,6 +46,7 @@ def test_sources_expose_the_frame_source_surface(tmp_path):
     for source in (synthetic, wav):
         assert isinstance(source, FrameSource)
         assert isinstance(source.name, str)
+        assert source.finite is True
         assert source.is_open is False
 
 
