@@ -67,6 +67,39 @@ host writes (`launch-settings.json`, below) and, only as a developer fallback
 when that file is missing or invalid, from the environment. argv is never read
 for behavior.
 
+### Microphone backend
+
+Without `dev_wav_path` the lease's `device` selects a PortAudio input, and the
+stream exists only while the worker holds the host's microphone lease: `open()`
+runs inside lease handling, `close()` runs before `lease_released`, and `pause`,
+`revoke` and a TTS suspend (a revoke) release it. Building the source or reading
+the settings never imports `sounddevice` and never touches a device.
+
+- `device` `""` or `"default"` selects PortAudio's default input. Any other value
+  is an exact device name first, then a case-insensitive substring; an ambiguous
+  name, no match, or an output-only device is a `SourceError`. Integer indexes
+  are not accepted: the frozen seam carries a name (at most 128 bytes).
+- The stream is blocking, mono `float32` at 16 kHz with 512-sample blocks, the
+  same geometry as every other source. An input overflow logs one stderr line and
+  the next block is read normally.
+- `XDG_RUNTIME_DIR`: the host launches with an empty environment, and PortAudio's
+  PulseAudio backend needs the per-user runtime directory to find the server. The
+  worker derives `/run/user/<uid>` in-process, or validates an inherited value in
+  a standalone launch, and accepts it only when it exists, is a real directory
+  (no symlink), is owned by the uid, and has mode exactly `0700`. It sets the
+  variable before importing `sounddevice`; there is no fallback to the
+  system-mode server. An unusable directory keeps the worker running without
+  audio: the next `lease_granted` answers `error{E_AUDIO_DEVICE}` with the reason
+  on stderr, and `ping` is still answered. There is no new exit code.
+- `sounddevice` 0.5.6 drives the system PortAudio (`/usr/lib/libportaudio.so.2`);
+  neither is bundled or redistributed (see [ATTRIBUTION.md](ATTRIBUTION.md)).
+
+The automated suite never opens the real microphone: `tests/test_mic.py` injects
+a fake `sounddevice` through `sys.path`. The owner-only check is
+`tests/test_mic_hardware.py`, skipped unless `WAKE_TEST_MIC=1` (marker
+`hardware`); it lists the devices and records about one second from the default
+input. Physical validation P-A12 stays with the owner.
+
 ### The settings file (`launch-settings.json`, T8a/T9)
 
 The host writes one JSON document into the package data directory, which is the
@@ -91,7 +124,7 @@ file:
 | `whisper_model` | `base`, `small` | `"small"` | CTranslate2 model for the Whisper engine and every capture |
 | `device` | `auto`, `cpu`, `cuda` | `"auto"` | `auto` tries CUDA `float16` and falls back to CPU `int8` |
 | `handoff` | JSON boolean | `true` | reuse the detected wake segment for `capture` (T7) |
-| `dev_wav_path` | string | `""` | developer-only WAV source instead of a microphone; absolute or relative to the cwd |
+| `dev_wav_path` | string | `""` | developer-only WAV source instead of the microphone; `""` uses the lease's `device` |
 | `models_dir` | string | `"models"` | models root; absolute, or relative to the cwd. `"models"` is `<cwd>/models` (`data/<id>/models`) in host mode; `""` is accepted and means the same default |
 
 `models_dir` is this worker's addition to the supervisor's list of settings: the
@@ -150,7 +183,7 @@ They apply only when `launch-settings.json` is absent or invalid:
 | `WAKE_WHISPER_MODEL` | `small` (default) or `base`: which pinned CTranslate2 Whisper model the Whisper engine and every capture transcriber use. |
 | `WAKE_DEVICE` | `auto` (default), `cpu`, or `cuda`. `auto` tries CUDA and falls back to CPU `int8`; an explicit device never falls back. |
 | `WAKE_PHRASE` | S6 wake phrase; defaults to `Makise`. It reaches both real engines, and each derives its hint prompt from it (`Vocabulario: Makise.`). The energy placeholder ignores it. |
-| `WAKE_DEV_WAV` | Developer-only audio: a 16 kHz mono 16-bit WAV replayed block by block through `WavFileSource`. Unset means there is no microphone backend yet, so a `lease_granted` is answered with `error{E_AUDIO_DEVICE}`. |
+| `WAKE_DEV_WAV` | Developer-only audio: a 16 kHz mono 16-bit WAV replayed block by block through `WavFileSource`. Unset means the lease's `device` selects the microphone backend (see [Microphone backend](#microphone-backend)). |
 | `WAKE_HANDOFF` | `on` (default) or `off`: answer `capture` from the VAD segment that produced the wake (one-breath «Makise, abre la ventana») instead of recording a second utterance. Note the file uses a JSON boolean, the variable `on`/`off`. See [Wake-utterance handoff](#wake-utterance-handoff-t7). |
 | `WAKE_MODELS_DIR` | standalone models root; defaults to the `models` sibling of `HF_HOME` when that is set, else the project cache `.build-cache/wake/models`. Ignored in host mode, like `HF_HOME`. |
 
@@ -162,7 +195,9 @@ directory (spec Addendum A.3). Nothing the worker needs comes from a variable:
 the settings file is relative to the cwd, every configured path is absolute or
 cwd-relative, and the models root comes from `launch-settings.json` (host mode:
 its `models_dir`, default `models` = `data/<id>/models`) or, without that file,
-from the standalone project cache.
+from the standalone project cache. `XDG_RUNTIME_DIR` is derived and validated
+in-process when it is absent (see [Microphone backend](#microphone-backend)), so
+it is never required from the environment.
 `HOME`, `PATH`,
 `HF_HOME`, `TMPDIR` and the `XDG_*` variables are never required. The tests
 spawn the interpreter with `env={}` (a `-I -c` bootstrap supplies the module
@@ -200,12 +235,10 @@ so retrying it without a change cannot succeed.
 
 v0 limitations, all deliberate:
 
-- There is no microphone backend yet. A `lease_granted` without `dev_wav_path`
-  answers `error{E_AUDIO_DEVICE}` immediately (fail closed, never a silent
-  lease). The seam flow, the capture endpointing and the transcription path are
-  complete; the microphone capture source and the device name the host sends are
-  a separate future task (the real-voice/microphone work P-A12 stays with the
-  owner).
+- The microphone is lease-bound and name-addressed: the lease's `device` must
+  match a PortAudio input name (exact first, then case-insensitive substring);
+  numeric device indexes are not accepted. The real-voice/microphone room check
+  (P-A12) stays with the owner; the automated suite uses the fake backend only.
 - Distribution is open: the developer package below bakes absolute interpreter
   paths and is not relocatable (D-W3).
 - Transcription runs synchronously inside the single loop, so a slow ASR engine

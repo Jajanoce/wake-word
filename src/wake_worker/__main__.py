@@ -21,8 +21,9 @@ from collections.abc import Callable, Mapping
 from typing import Final
 
 from .engines import EngineConfigError, EngineSettings, build_engine
+from .mic import MicrophoneSource
 from .settings import load_settings
-from .sources import FrameSource, SourceError, WavFileSource
+from .sources import FrameSource, WavFileSource
 from .transport import StdioTransport, claim_stdout_for_protocol
 from .worker import (
     EXIT_BAD_HANDSHAKE,
@@ -66,13 +67,16 @@ def config_from_environment(environ: Mapping[str, str] | None = None) -> WorkerC
 
 
 def make_source_factory(dev_wav: str | None) -> Callable[[str], FrameSource]:
-    """Audio for a lease: the developer WAV, or nothing (no mic backend yet)."""
+    """Audio for a lease: the developer WAV, else the microphone the lease names.
+
+    The object is inert until `open()`, which the worker calls only inside lease
+    handling, so no host setting or source construction touches an audio device.
+    """
 
     def build(device: str) -> FrameSource:
-        del device  # v0 resolves no device name: the WAV or an error
-        if dev_wav is None:
-            raise SourceError("no microphone backend yet")
-        return WavFileSource(dev_wav)
+        if dev_wav is not None:
+            return WavFileSource(dev_wav)
+        return MicrophoneSource(device)
 
     return build
 

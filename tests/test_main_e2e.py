@@ -26,7 +26,7 @@ import wake_worker
 from wake_worker import models
 from wake_worker import protocol as p
 from wake_worker.core.matcher import normalize
-from wake_worker.sources import SourceError
+from wake_worker.sources import WavFileSource
 
 SRC_DIR: Final = Path(wake_worker.__file__).resolve().parents[1]
 TIMEOUT: Final = 15.0
@@ -96,13 +96,19 @@ class ChildHost:
 
 def test_the_environment_sets_the_phrase_and_the_audio_setting():
     from wake_worker.__main__ import config_from_environment, make_source_factory
+    from wake_worker.mic import MicrophoneSource
 
     assert config_from_environment({}).phrase == "Makise"
     assert config_from_environment({"WAKE_PHRASE": "despierta"}).phrase == "despierta"
     assert config_from_environment({"WAKE_PHRASE": ""}).phrase == "Makise"
 
-    with pytest.raises(SourceError, match="no microphone backend yet"):
-        make_source_factory(None)("default")
+    # Without a dev WAV the lease's device selects the microphone source; the
+    # object only opens the stream when the worker holds a lease.
+    microphone = make_source_factory(None)("usb")
+    assert isinstance(microphone, MicrophoneSource)
+    assert microphone.is_open is False
+    developer = make_source_factory("audio/dev.wav")("default")
+    assert isinstance(developer, WavFileSource)
 
     # T7: the handoff is on by default and the environment can turn it off.
     assert config_from_environment({}).handoff_enabled is True
