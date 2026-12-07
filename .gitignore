@@ -1,0 +1,6 @@
+# Wake-word worker (uv env, caches, models)
+.venv/
+__pycache__/
+.pytest_cache/
+.build-cache/
+models/
