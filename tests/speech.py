@@ -7,8 +7,8 @@ piped straight into `/usr/bin/ffmpeg`, which resamples it to 16 kHz mono float32
 No intermediate audio file and no `/tmp` write is involved.
 
 The result is cached under the project cache — `$WAKE_CORPUS_DIR`, by default
-`/mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/corpus` — never under the
-worktree and never under `/home` or `/tmp`.
+`.build-cache/wake/corpus` in this repository — never under the worktree and
+never under `/home` or `/tmp`.
 """
 
 from __future__ import annotations
@@ -24,13 +24,13 @@ import numpy as np
 
 SAMPLE_RATE: Final = 16000
 UTTERANCE: Final = "hola, Makise, ¿me escuchas?"
-PIPER: Final = Path("/home/jajanoc/.local/bin/piper")
-VOICE: Final = Path("/home/jajanoc/.local/share/piper-voices/es_MX-claude-high.onnx")
+PIPER: Final = Path(os.environ.get("PIPER_BIN", "piper"))
+VOICE: Final = Path(os.environ.get("PIPER_VOICE", "es_MX-claude-high.onnx"))
 FFMPEG: Final = Path("/usr/bin/ffmpeg")
 CORPUS: Final = Path(
     os.environ.get(
         "WAKE_CORPUS_DIR",
-        "/mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/corpus",
+        Path(__file__).resolve().parents[1] / ".build-cache" / "wake" / "corpus",
     )
 )
 DEFAULT_VOICE_RATE: Final = 22050

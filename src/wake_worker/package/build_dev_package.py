@@ -27,7 +27,7 @@ directory is refused.
 
 Usage:
 
-    cd wake_worker && source env.sh
+    source env.sh
     uv run python src/wake_worker/package/build_dev_package.py
 
 The interpreter default is `sys.executable` without resolving its symlinks: the

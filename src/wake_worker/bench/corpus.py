@@ -36,8 +36,10 @@ from ..models import PROJECT_CACHE
 
 SAMPLE_RATE: Final = 16000
 SEED: Final = 20261204
-PIPER: Final = Path("/home/jajanoc/.local/bin/piper")
-VOICE: Final = Path("/home/jajanoc/.local/share/piper-voices/es_MX-claude-high.onnx")
+# Piper is a local tool, not a dependency: point PIPER_BIN at the binary and
+# PIPER_VOICE at the voice model, and nothing workstation-specific is pinned here.
+PIPER: Final = Path(os.environ.get("PIPER_BIN", "piper"))
+VOICE: Final = Path(os.environ.get("PIPER_VOICE", "es_MX-claude-high.onnx"))
 FFMPEG: Final = Path("/usr/bin/ffmpeg")
 DEFAULT_VOICE_RATE: Final = 22050
 PIPER_ARGS: Final = ("--output-raw", "--sentence-silence", "0.0")

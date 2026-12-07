@@ -310,7 +310,7 @@ numbers can be reproduced on any machine with the pinned models.
 ## 8. Reproducing
 
 ```sh
-cd wake_worker && source env.sh
+source env.sh
 
 # corpus (~1.5 min, cached; 179 MB under .build-cache/wake/corpus/bench)
 PYTHONPATH=src uv run python -m wake_worker.bench corpus

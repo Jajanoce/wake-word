@@ -8,9 +8,9 @@ core (ring buffer, Silero VAD, segmenter, phrase matcher) is in
 
 ## Development
 
-Python 3.12 is managed by uv and every uv/HF cache lives in the project SSD cache
-(`/mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake`), so nothing is written to
-`~/.local/share`, `~/.cache` or `/tmp`. From this directory:
+Python 3.12 is managed by uv and every uv/HF cache lives in the repository's own
+`.build-cache/wake` cache, so nothing is written to `~/.local/share`, `~/.cache`
+or `/tmp`. From this directory:
 
 ```sh
 source env.sh
@@ -283,7 +283,7 @@ the worker keeps answering host messages and a `capture` is discarded.
 (host increment I6). It is a **developer-only** package: not distributable.
 
 ```sh
-cd wake_worker && source env.sh
+source env.sh
 uv run python src/wake_worker/package/build_dev_package.py
 ```
 
@@ -516,7 +516,7 @@ microphone is ever opened and nothing it generates is committed:
 | `.build-cache/wake/bench/<run>/` | raw JSON per configuration: per-clip rows, threshold sweeps, stream detections, resources and hardware |
 
 ```sh
-cd wake_worker && source env.sh
+source env.sh
 
 # generate or reuse the corpus (deterministic: same seed, same sha256s)
 PYTHONPATH=src uv run python -m wake_worker.bench corpus
@@ -524,12 +524,12 @@ PYTHONPATH=src uv run python -m wake_worker.bench corpus
 # measure one configuration per invocation
 for engine in kws whisper-base-cpu whisper-base-cuda whisper-small-cpu whisper-small-cuda; do
   PYTHONPATH=src uv run python -m wake_worker.bench run --engine "$engine" \
-    --out /mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/bench/run1
+    --out .build-cache/wake/bench/run1
 done
 
 # render the summary table
 PYTHONPATH=src uv run python -m wake_worker.bench report \
-  --runs /mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/bench/run1
+  --runs .build-cache/wake/bench/run1
 ```
 
 Each `run` measures the detector alone (load time, first call, median/p95 inference
