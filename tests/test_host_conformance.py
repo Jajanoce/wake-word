@@ -41,9 +41,11 @@ SHAPES = {
     "string": frozenset({"type", "maxLength", "default"}),
     "enum": frozenset({"type", "values", "default"}),
 }
-LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
-SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
-DIGEST = re.compile(r"^[0-9a-f]{64}$")
+# `fullmatch`, not `match` with `$`: `$` also matches before a final newline, and
+# the host is stricter than that. `[0-9]`, not `\d`: `\d` accepts any Unicode digit.
+LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
+SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+DIGEST = re.compile(r"[0-9a-f]{64}")
 API = (1, 0, 0)
 
 
@@ -60,7 +62,7 @@ def refuse(rule: str, detail: str) -> None:
 
 
 def semver(value: Any) -> tuple[int, int, int]:
-    match = SEMVER.match(value) if isinstance(value, str) else None
+    match = SEMVER.fullmatch(value) if isinstance(value, str) else None
     if match is None:
         refuse("E_VERSION", f"{value!r} is not strict semver")
     return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
@@ -104,7 +106,7 @@ def check_manifest(document: Any) -> None:
     mod_id = document["id"]
     labels = mod_id.split(".") if isinstance(mod_id, str) else []
     need(len(labels) >= 2 and len(mod_id.encode("utf-8")) <= 255
-         and all(LABEL.match(label) for label in labels),
+         and all(LABEL.fullmatch(label) for label in labels),
          "E_ID", f"{mod_id!r} is not a manifest v1 id")
     semver(document["version"])
     api = document["hostApi"]
@@ -129,7 +131,7 @@ def check_manifest(document: Any) -> None:
              "E_PLATFORM", f"{row!r} is not an os/arch/digest row")
         need(row["os"] == "linux" and row["arch"] in {"x86_64", "aarch64"},
              "E_PLATFORM", f"{row['os']!r}/{row['arch']!r} is unsupported")
-        need(isinstance(row["digest"], str) and bool(DIGEST.match(row["digest"])),
+        need(isinstance(row["digest"], str) and bool(DIGEST.fullmatch(row["digest"])),
              "E_DIGEST", f"{row['digest']!r} is not 64 lowercase hex")
         need((row["os"], row["arch"]) not in seen, "E_PLATFORM",
              f"{row['arch']!r} is declared twice")
@@ -146,6 +148,16 @@ def check_manifest(document: Any) -> None:
         check_setting(name, shape)
 
 
+def selected_row(document: dict[str, Any]) -> int:
+    """The index of the platforms row `store.rs` hashes for this machine."""
+    machine = platform.machine()
+    try:
+        return next(index for index, row in enumerate(document["platforms"])
+                    if row["arch"] == machine)
+    except StopIteration:
+        raise Refused("E_DIGEST", f"no platforms row for {machine}") from None
+
+
 def check_package(package: Path, document: dict[str, Any]) -> None:
     """The store.rs view: exactly manifest + entry, regular, executable, hashed."""
     entries = sorted(package.iterdir())
@@ -160,12 +172,7 @@ def check_package(package: Path, document: dict[str, Any]) -> None:
         refuse("E_ENTRY", f"{entry.name} is not an executable regular file")
     if entry.stat().st_size > 256 * 1024 * 1024:
         refuse("E_ENTRY", f"{entry.name} is larger than 256 MiB")
-    row = next(
-        (item for item in document["platforms"] if item["arch"] == platform.machine()),
-        None,
-    )
-    if row is None:
-        refuse("E_DIGEST", f"no platforms row for {platform.machine()}")
+    row = document["platforms"][selected_row(document)]
     digest = hashlib.sha256(entry.read_bytes()).hexdigest()
     if row["digest"] != digest:
         refuse("E_DIGEST", f"{row['digest']} != the entry sha256 {digest}")
@@ -238,6 +245,20 @@ def refused(
     assert raised.value.rule == rule
 
 
+def refusal_document(document: dict[str, Any]) -> dict[str, Any]:
+    """The digest counter-example: edit the row `store.rs` hashes, not row 0."""
+    return mutated(document, lambda m: m["platforms"][selected_row(m)].update(
+        digest="0" * 64))
+
+
+def duplicate_phrase_key(raw: bytes) -> bytes:
+    """Insert a second, equal phrase key taken from the document's own bytes."""
+    match = re.search(rb'"phrase":"([^"\\]*)"', raw)
+    assert match is not None, "the document declares no phrase value to duplicate"
+    pair = match.group(0)
+    return raw.replace(pair, pair + b"," + pair, 1)
+
+
 def host_settings(manifest: dict[str, Any], **stored: Any) -> bytes:
     """The launch-settings.json the host writes: every key, sorted, compact."""
     values = {name: shape["default"] for name, shape in manifest["settings"].items()}
@@ -284,7 +305,8 @@ def test_closed_key_sets_reject_an_unknown_field(manifest, rule, change):
 
 @pytest.mark.parametrize("value", ["utsuwa.wake", "utsuwa", ".utsuwa.wake", "utsuwa..wake",
                                    "Utsuwa.wake", "utsuwa.wake-", "utsuwa.wake ",
-                                   "a." + "b" * 254])
+                                   "a." + "b" * 254,
+                                   pytest.param("utsuwa.wake\n", id="last-label-newline")])
 def test_the_id_is_the_ready_mod_id_and_a_v1_id(manifest, value):
     if value == "utsuwa.wake":
         assert manifest["id"] == ready_frame().mod_id == settings_module.MOD_ID
@@ -301,6 +323,11 @@ def test_the_id_is_the_ready_mod_id_and_a_v1_id(manifest, value):
     for name, a in [("other-major", {"min": "2.0.0", "max": "2.0.0"}),
                     ("min-over-max", {"min": "1.1.0", "max": "1.0.0"}),
                     ("min-major-0", {"min": "0.9.0", "max": "1.0.0"})]
+] + [
+    pytest.param("E_VERSION", lambda m, v=v: m.update(version=v), id=f"version-{name}")
+    for name, v in [("trailing-newline", "1.0.0\n"),
+                    ("arabic-indic-patch", "1.0.1\u0662"),
+                    ("arabic-indic-major", "\u0661.0.0")]
 ])
 def test_the_version_and_host_api_are_strict(manifest, rule, change):
     refused(manifest, change, rule)
@@ -324,6 +351,9 @@ def platform_row(os_name: str = "linux", arch: str = "x86_64",
     pytest.param("E_PLATFORM", [platform_row(arch="arm64")], id="wrong-arch"),
     pytest.param("E_DIGEST", [platform_row(digest="0" * 63)], id="short-digest"),
     pytest.param("E_DIGEST", [platform_row(digest="A" * 64)], id="uppercase-digest"),
+    pytest.param("E_DIGEST", [platform_row(digest="a" * 64 + "\n")], id="newline-digest"),
+    pytest.param("E_DIGEST", [platform_row(digest="a" * 63 + "\u0661")],
+                 id="non-ascii-digit-digest"),
     pytest.param("E_PLATFORM", [platform_row(), platform_row()], id="duplicate"),
 ])
 def test_platform_rows_are_supported_arches_with_a_lowercase_digest(manifest, rule, platforms):
@@ -361,10 +391,28 @@ def test_the_package_holds_only_the_executable_entry_and_the_manifest(
     entry = package / manifest["entry"]
     assert row["digest"] == hashlib.sha256(entry.read_bytes()).hexdigest()
     with pytest.raises(Refused) as raised:
-        check_package(
-            package,
-            mutated(manifest, lambda m: m["platforms"][0].update(digest="0" * 64)),
-        )
+        check_package(package, refusal_document(manifest))
+    assert raised.value.rule == "E_DIGEST"
+
+
+def test_the_digest_counter_example_edits_the_row_the_package_check_hashes(
+    package, manifest
+):
+    """store.rs hashes one row; an earlier row must not absorb the counter-example."""
+    machine = platform.machine()
+    other = "aarch64" if machine == "x86_64" else "x86_64"
+    digest = hashlib.sha256((package / manifest["entry"]).read_bytes()).hexdigest()
+    document = mutated(manifest, lambda m: m.update(platforms=[
+        platform_row(arch=other, digest="1" * 64),
+        platform_row(arch=machine, digest=digest),
+    ]))
+    check_package(package, document)
+    # The machine's row is index 1, so editing index 0 must not raise...
+    check_package(package, mutated(document,
+                                   lambda m: m["platforms"][0].update(digest="0" * 64)))
+    # ...and the counter-example must edit the row store.rs hashes.
+    with pytest.raises(Refused) as raised:
+        check_package(package, refusal_document(document))
     assert raised.value.rule == "E_DIGEST"
 
 
@@ -468,9 +516,7 @@ def test_an_empty_phrase_and_models_dir_follow_the_worker_loader(manifest, tmp_p
                  id="schema-version"),
     pytest.param(lambda raw: raw.replace(b'"modId":"utsuwa.wake"', b'"modId":"utsuwa.other"'),
                  id="mod-id"),
-    pytest.param(lambda raw: raw.replace(b'"phrase":"Makise"',
-                                         b'"phrase":"Makise","phrase":"Otra"'),
-                 id="duplicate-key"),
+    pytest.param(duplicate_phrase_key, id="duplicate-key"),
 ])
 def test_an_invalid_host_document_falls_back_with_one_log_line(
     manifest, tmp_path, caplog, mangle
@@ -486,3 +532,13 @@ def test_an_invalid_host_document_falls_back_with_one_log_line(
     records = records_for(caplog)
     assert len(records) == 1 and records[0].levelno == logging.WARNING
     assert "invalid" in records[0].getMessage()
+
+
+@pytest.mark.parametrize("phrase", ["Makise", "Despierta", ""])
+def test_the_duplicate_key_mutation_derives_the_key_from_the_document(manifest, phrase):
+    """Another phrase default must not turn the duplicate-key mutation into a no-op."""
+    original = mutated(manifest, lambda m: m["settings"]["phrase"].update(default=phrase))
+    raw = host_settings(original)
+    duplicate = duplicate_phrase_key(raw)
+    assert duplicate != raw, "the duplicate key must change the document's bytes"
+    assert duplicate.count(b'"phrase"') == 2
