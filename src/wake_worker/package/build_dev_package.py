@@ -315,6 +315,11 @@ def main(argv: list[str] | None = None) -> int:
     manifest = json.loads((package / MANIFEST).read_text(encoding="utf-8"))
     entry = package / ENTRY
     digest = hashlib.sha256(entry.read_bytes()).hexdigest()
+    print(
+        "developer-only: absolute interpreter and module paths, not relocatable "
+        "(D-W3)",
+        file=sys.stderr,
+    )
     print(f"package: {package}")
     for row in manifest["platforms"]:
         print(f"  {row['os']}/{row['arch']} sha256 {row['digest']}")
@@ -325,11 +330,6 @@ def main(argv: list[str] | None = None) -> int:
         "note: developer package for this machine only; it bakes absolute paths "
         "to this repository and its .venv, so rebuild and import it again as an "
         "update if either moves or run.sh changes"
-    )
-    print(
-        "developer-only: absolute interpreter and module paths, not relocatable "
-        "(D-W3)",
-        file=sys.stderr,
     )
     return 0
 

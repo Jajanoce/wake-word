@@ -293,6 +293,14 @@ def test_a_build_prints_the_manifest_to_import_entry_and_digest(tmp_path, capsys
         assert phrase in stdout[-1], phrase
 
 
+def test_a_build_keeps_the_developer_only_warning_on_stderr(tmp_path, capsys):
+    assert builder.main(["--out", str(tmp_path / "out")]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.err and captured.err.startswith("developer-only:")
+    assert captured.out.splitlines()[-1].startswith("note: ")
+
+
 def test_a_refused_build_prints_none_of_the_install_lines(tmp_path, capsys):
     out = tmp_path / "out"
     package = builder.build(out)
