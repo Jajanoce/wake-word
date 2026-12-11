@@ -310,10 +310,10 @@ def test_resolve_root_ignores_an_existing_cwd_models_directory_when_standalone(
     (tmp_path / "models").mkdir()
 
     assert models.resolve_root(environ={}, cwd=tmp_path) == (
-        models.PROJECT_CACHE / "models"
+        models.project_cache({}) / "models"
     )
     assert models.resolve_root(environ={}, cwd=tmp_path, mode="standalone") == (
-        models.PROJECT_CACHE / "models"
+        models.project_cache({}) / "models"
     )
 
 
@@ -419,24 +419,31 @@ def test_verify_and_ensure_take_an_explicit_root(tmp_path, monkeypatch):
 # --- the project cache (D-1) ----------------------------------------------
 
 
-def test_the_project_cache_lives_inside_this_repository():
-    # D-1: the cache is `<repo>/.build-cache/wake`, derived from the directory
-    # that holds `pyproject.toml`. The expected root comes from this test file's
-    # location, not from `models`, so a wrong depth cannot agree with itself.
+def test_the_default_project_cache_lives_inside_this_repository():
+    # D-1: the *default* cache is `<repo>/.build-cache/wake`, derived from the
+    # directory that holds `pyproject.toml`. The expected root comes from this
+    # test file's location, not from `models`, so a wrong depth cannot agree with
+    # itself. The effective root follows WAKE_CACHE_ROOT, which may be outside
+    # the checkout, so containment is asserted for the default only (R3-001).
     default = REPO_ROOT / ".build-cache" / "wake"
     override = os.environ.get("WAKE_CACHE_ROOT")
 
     assert models.project_cache({}) == default
-    assert models.PROJECT_CACHE == (Path(override) if override else default)
-    assert models.PROJECT_CACHE.is_relative_to(REPO_ROOT)
+    assert default.is_relative_to(REPO_ROOT)
+    expected = Path(override).expanduser() if override else default
+    assert models.PROJECT_CACHE == expected
 
 
 def test_the_project_cache_honours_the_wake_cache_root_override(tmp_path):
     # The variable wins when it is set and non-empty (env.sh exports an absolute
-    # path); an empty value does not select an empty cache root.
+    # path); an empty value does not select an empty cache root, and a
+    # `~`-prefixed value expands as production does (R3-001).
     override = tmp_path / "elsewhere" / "wake"
 
     assert models.project_cache({"WAKE_CACHE_ROOT": str(override)}) == override
+    assert models.project_cache({"WAKE_CACHE_ROOT": "~/wake-cache"}) == (
+        Path("~/wake-cache").expanduser()
+    )
     assert models.project_cache({"WAKE_CACHE_ROOT": ""}) == (
         REPO_ROOT / ".build-cache" / "wake"
     )

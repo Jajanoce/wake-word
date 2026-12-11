@@ -250,11 +250,13 @@ def test_parse_args_names_the_five_engine_configs():
 
 def test_the_output_directory_must_stay_in_the_project_cache(tmp_path):
     inside = models.PROJECT_CACHE / "bench" / "unit"
-    # Non-vacuous only while the cache is inside this checkout (D-1): a run
-    # directory in the repository tree itself must be refused.
-    assert models.PROJECT_CACHE.is_relative_to(REPO_ROOT)
     assert run.resolve_out_dir(inside) == inside
 
+    # The guard is relative to the cache root in force, so these refusals hold
+    # under any supported WAKE_CACHE_ROOT, inside or outside this checkout
+    # (R1-001); the checkout and /tmp are never inside the cache.
+    assert not REPO_ROOT.is_relative_to(corpus.CACHE_ROOT)
+    assert not Path("/tmp/wake-bench").is_relative_to(corpus.CACHE_ROOT)
     with pytest.raises(corpus.BenchPathError):
         run.resolve_out_dir("/tmp/wake-bench")
     with pytest.raises(corpus.BenchPathError):

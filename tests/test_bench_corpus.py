@@ -283,10 +283,10 @@ def test_a_directory_outside_the_project_cache_is_refused(forbidden):
 
 
 def test_the_repository_tree_itself_is_refused():
-    # Non-vacuous only while the bench cache is inside this checkout (D-1): the
-    # same directory holds no `.build-cache` component, so the refusal is the
-    # one that stops generated audio, results or scratch landing in the tree.
-    assert corpus.CACHE_ROOT.is_relative_to(REPO_ROOT)
+    # The guard is relative to the cache root in force (D-1), so it holds under
+    # any supported WAKE_CACHE_ROOT, inside or outside this checkout: the bench
+    # root never contains the checkout itself, so the tree is always refused
+    # (R1-001). Removing the guard would drop the refusal and fail this test.
     assert not REPO_ROOT.is_relative_to(corpus.CACHE_ROOT)
 
     with pytest.raises(corpus.BenchPathError):

@@ -214,14 +214,17 @@ def test_the_builder_default_out_is_the_repository_cache():
     # D-1: the default is `<repo>/.build-cache/wake/package`, the same cache root
     # `wake_worker.models` uses. The builder is run directly, so the worker
     # package may not be importable there: its duplicated derivation is pinned
-    # here, and the expected root comes from this file's own location.
+    # here, and the expected root comes from this file's own location. The
+    # effective default follows WAKE_CACHE_ROOT, expanded as production does
+    # (R3-001), so a `~`-prefixed root is not compared as a literal path.
     override = os.environ.get("WAKE_CACHE_ROOT")
     default = PROJECT_ROOT / ".build-cache" / "wake"
 
     assert builder.project_cache({}) == default
     assert builder.project_cache({}) == models.project_cache({})
     assert builder.project_cache({}).is_relative_to(PROJECT_ROOT)
-    assert builder.DEFAULT_OUT == (Path(override) if override else default) / "package"
+    expected_out = (Path(override).expanduser() if override else default) / "package"
+    assert builder.DEFAULT_OUT == expected_out
     assert (builder.project_cache({}) / "package").parts[-3:] == (
         ".build-cache",
         "wake",
