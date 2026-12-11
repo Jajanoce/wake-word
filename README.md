@@ -23,6 +23,31 @@ pytest's `--basetemp` at `$TMPDIR/pytest`, so test scratch never lands in `/tmp`
 `uv.lock` is committed and `.venv/` is not. The project is not built as a wheel yet
 (`[tool.uv] package = false`), so pytest adds `src/` to `sys.path`.
 
+### Test suite status and skipped tests
+
+One run on the development machine at commit `91b3bd2`:
+
+```sh
+source env.sh && uv run pytest -q      # or: .venv/bin/python -m pytest -q
+```
+
+It reported 663 passed and 38 skipped in about 11 s, with no network and no
+microphone. Those are the counts at the time of writing, not a guarantee: they
+change as tests are added, and the run command is the source of truth. Nothing
+was downloaded for them; the skips, by cause:
+
+| cause | skips | where |
+| --- | --- | --- |
+| no Piper text-to-speech binary and voice, so real speech cannot be synthesised | 20 | 16 across `tests/test_kws.py`, `tests/test_main_e2e.py` and `tests/test_whisper.py`, plus 4 in `tests/test_core_vad.py` |
+| models absent from the repository cache (a fresh checkout has none) | 17 | 14 KWS model tests in `tests/test_kws.py`, 3 whisper-small end-to-end tests in `tests/test_main_e2e.py` |
+| owner-run microphone hardware test, gated by `WAKE_TEST_MIC=1` | 1 | `tests/test_mic_hardware.py` |
+
+No skip comes from `ffmpeg` in this run: `tests/speech.py` looks for it too, but
+reports the missing Piper binary first. None of these skips affects installing
+and using the mod in the Utsuwa UI; they matter to those tests and to the
+[engine bench](#engine-bench-d-w2-s5), which also needs Piper. The 17 model
+tests would run if the models were placed in `<repo>/.build-cache/wake/models`.
+
 ## Seam conformance
 
 The wire is the frozen process-mod seam v0,
@@ -327,6 +352,20 @@ The `models_dir` setting defaults to `models`, which the host resolves to
 `<package data directory>/models`; a purge of the mod deletes it, so prefer an
 absolute `models_dir` outside that data directory.
 
+For this local test on the development machine, `models_dir` can be
+`/mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/models`: that workspace
+directory already holds `whisper-small`, `whisper-base` and `kws`, and it is the
+directory the startup measurement in [Operational notes](#operational-notes) used
+(whisper-small). No download is needed. That path belongs to this machine's
+workspace and is **not** a distributable default; every other setup points
+`models_dir` at its own absolute models directory.
+
+The repository's own cache, `<repo>/.build-cache/wake`, holds **no models**: a
+fresh checkout has only the uv cache and the managed Python there, so the tests
+that need models are skipped (see [Test suite status and skipped
+tests](#test-suite-status-and-skipped-tests)). The host never downloads models
+either, so `models_dir` must point at a directory that already has them.
+
 To fetch the pinned models manually, with network access:
 
 ```sh
@@ -365,10 +404,13 @@ rebuild.
 ### Step 5: activate, configure and start
 
 Click **Activate**: **Start** stays disabled until the mod is active. In the
-settings form set `models_dir` to the absolute models directory (the other
-defaults are phrase `Makise`, engine `whisper`, `whisper_model` `small`, device
-`auto`, handoff on, `dev_wav_path` empty) and save. Click **Start process**: the
-state goes `starting`, then `running`, and the microphone starts listening.
+settings form set `models_dir` to the absolute models directory from
+[Step 2](#step-2-prepare-the-models) -- for this local test
+`/mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/models`, which already
+holds the models and needs no download -- and save. The other defaults are
+phrase `Makise`, engine `whisper`, `whisper_model` `small`, device `auto`,
+handoff on, `dev_wav_path` empty. Click **Start process**: the state goes
+`starting`, then `running`, and the microphone starts listening.
 Pause/Resume microphone and Stop process are on the same panel.
 
 ### Step 6: use it
