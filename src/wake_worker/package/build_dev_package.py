@@ -30,6 +30,11 @@ Usage:
     source env.sh
     uv run python src/wake_worker/package/build_dev_package.py
 
+On success it prints the package directory, its platform digest row, the exact
+`manifest.json` to import, the entry, the entry's SHA-256 and a note that the
+package must be rebuilt and re-imported if this repository, its `.venv` or
+`run.sh` changes.
+
 The interpreter default is `sys.executable` without resolving its symlinks: the
 venv finds its own site-packages through the `pyvenv.cfg` next to that path.
 """
@@ -308,9 +313,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     manifest = json.loads((package / MANIFEST).read_text(encoding="utf-8"))
+    entry = package / ENTRY
+    digest = hashlib.sha256(entry.read_bytes()).hexdigest()
     print(f"package: {package}")
     for row in manifest["platforms"]:
         print(f"  {row['os']}/{row['arch']} sha256 {row['digest']}")
+    print(f"manifest: {package / MANIFEST}")
+    print(f"entry: {entry}")
+    print(f"digest: {digest}")
+    print(
+        "note: developer package for this machine only; it bakes absolute paths "
+        "to this repository and its .venv, so rebuild and import it again as an "
+        "update if either moves or run.sh changes"
+    )
     print(
         "developer-only: absolute interpreter and module paths, not relocatable "
         "(D-W3)",

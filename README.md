@@ -26,8 +26,11 @@ pytest's `--basetemp` at `$TMPDIR/pytest`, so test scratch never lands in `/tmp`
 ## Seam conformance
 
 The wire is the frozen process-mod seam v0,
-[`coordination/PROCESS-MOD-SEAM-V0.md`](../coordination/PROCESS-MOD-SEAM-V0.md) at
-`2a41b5b354b176803a0e608f075cac2132ea115c` (host `feat/mod-host-process`).
+[`coordination/PROCESS-MOD-SEAM-V0.md`](../../coordination/PROCESS-MOD-SEAM-V0.md)
+at `2a41b5b354b176803a0e608f075cac2132ea115c` (host `feat/mod-host-process`).
+That path is relative to this repository checked out as `mods/wake-word` in the
+Utsuwa Modded workspace: the seam lives in the workspace root and is not part of
+this repository.
 `tests/seam_vectors.py` copies the spec's constants, closed sets and Appendix A
 vectors, and `tests/test_seam_vectors.py` pins the implementation to them, so no
 constant or field can drift silently.
@@ -277,10 +280,164 @@ one-time module/JIT load.
 - When the developer WAV runs out, the stream stays open but is no longer read;
 the worker keeps answering host messages and a `capture` is discarded.
 
+## Install and use in Utsuwa (developer package, local use)
+
+End-to-end path from this repository to a running mod in the Utsuwa mod
+administration UI. It stays a developer package: the entry bakes absolute paths
+of this machine, so it is not relocatable and not distributable (D-W3). The
+build mechanics, the atomic publish and the manifest fields are in
+[Developer test package](#developer-test-package-host-i6-developer-only) below.
+
+### Prerequisites
+
+- `uv`.
+- Python 3.12, provided by uv's managed interpreter: the system Python is not used.
+- The system PortAudio library (`/usr/lib/libportaudio.so.2`, Arch package
+  `portaudio`).
+- A working NVIDIA driver only for GPU inference: the CUDA runtime wheel arrives
+  with `uv sync --extra gpu`, and no system CUDA installation is used.
+- PulseAudio or PipeWire-pulse running for the user session.
+
+The first `uv sync` needs the caches in `.build-cache/wake` or network access. An
+offline sync works when the uv cache and the managed Python are already present
+there.
+
+### Step 1: synchronise the environment
+
+```sh
+source env.sh
+uv sync --extra gpu        # add --offline when the cache is complete
+```
+
+### Step 2: prepare the models
+
+The host **never downloads models**, so you provide them. They live under one
+directory, one subdirectory per model:
+
+```text
+<models_dir>/whisper-small/config.json
+<models_dir>/whisper-small/model.bin
+<models_dir>/whisper-small/tokenizer.json
+<models_dir>/whisper-small/vocabulary.txt
+<models_dir>/whisper-base/        # optional
+<models_dir>/kws/                 # optional, only for engine kws
+```
+
+The `models_dir` setting defaults to `models`, which the host resolves to
+`<package data directory>/models`; a purge of the mod deletes it, so prefer an
+absolute `models_dir` outside that data directory.
+
+To fetch the pinned models manually, with network access:
+
+```sh
+source env.sh
+uv run python -m wake_worker.fetch_models whisper-small   # also whisper-base, kws
+```
+
+It writes under `<repo>/.build-cache/wake/models` (or `$WAKE_MODELS_DIR`) and
+verifies every file's size and SHA-256 against the pins in
+`src/wake_worker/models.py`.
+
+### Step 3: build the package
+
+```sh
+source env.sh
+uv run python src/wake_worker/package/build_dev_package.py
+```
+
+It writes `<repo>/.build-cache/wake/package/utsuwa.wake/{manifest.json,run.sh}`
+(or under `$WAKE_CACHE_ROOT/package`) and prints the package directory and its
+platform digest row, then `manifest:` (the exact file to import in step 4),
+`entry:`, `digest:` and a closing `note:` reminding you to re-import after a
+rebuild.
+
+### Step 4: import it in the administration UI
+
+1. Settings, Developer, Mods: enable **Enable Mods administration**. It is a
+   local developer toggle, and the Mods page stays blocked without it.
+2. Settings, Mods: choose **Import package**. The field is **Package path** and
+   takes the local path of the JSON file `manifest.json` -- a file path, not a
+   directory or an archive; its parent directory is the package root.
+3. **Inspect package** shows the id `utsuwa.wake`, the version, the capabilities
+   and the digest, and re-verifies the digest of `run.sh`. **Approve and
+   install** installs it.
+
+### Step 5: activate, configure and start
+
+Click **Activate**: **Start** stays disabled until the mod is active. In the
+settings form set `models_dir` to the absolute models directory (the other
+defaults are phrase `Makise`, engine `whisper`, `whisper_model` `small`, device
+`auto`, handoff on, `dev_wav_path` empty) and save. Click **Start process**: the
+state goes `starting`, then `running`, and the microphone starts listening.
+Pause/Resume microphone and Stop process are on the same panel.
+
+### Step 6: use it
+
+Say the phrase followed by the request, for example "Makise, ...". The worker
+proposes the transcript to the host, and the host places it in the chat composer
+(observed in the host's own validation with a synthetic worker; a real chat turn
+needs a configured provider). The real microphone and voice are **not validated
+yet** (owner check P-A12).
+
+### How the install works
+
+The host copies **only** `mod.json` (the manifest) and the entry `run.sh` into
+its private package store,
+`<app data>/mods/v1/packages/utsuwa.wake/<version>/` (directories `0700`, entry
+`0700`). The interpreter, this repository's `src/` and the `.venv` stay where
+they are, and the digest covers only `run.sh`. This repository and its `.venv`
+must therefore stay at their current paths while the mod is installed; the
+package is not relocatable and not distributable (decision **D-W3** is open).
+After a rebuild -- a changed interpreter path, or any change to `run.sh`, changes
+the digest -- import the new `manifest.json` again; the UI offers it as an
+update.
+
+The worker's working directory is the host's private data directory,
+`<app data>/mods/v1/data/utsuwa.wake/`, where the host writes
+`launch-settings.json` before every start. There is no hot reload: after
+changing a setting, Stop and Start. `<app data>` is the Utsuwa application data
+directory of the build you run (for the `core/develop` build the identifier is
+`com.utsuwa.app`; confirm it on your machine). Uninstall keeps the data
+directory; Purge deletes it, including `models/` if you used the default.
+
+### Operational notes
+
+- Quit the application normally from its UI. Killing it with SIGTERM/SIGKILL can
+  leave a run marker, and the next start may open in safe mode (host behaviour
+  reported by the host team).
+- While a worker is starting, the host may hold its registry lock for up to the
+  5 s handshake limit, so the Mods page and other administration calls can pause
+  briefly (known host limit, recorded in seam addendum C.13).
+- The worker answers the handshake in about 1.3 s cold and 0.7 s warm: a single
+  measurement on the development machine (RTX 5070 Ti, `whisper small`, models
+  already on disk), not a guarantee.
+
+### Last error in the Process panel
+
+The host codes below come from the seam and from the worker's exit table.
+
+| code | meaning and fix |
+| --- | --- |
+| `E_WORKER_CONFIG` | worker exit 4: models missing or not matching the pinned hashes, or an invalid engine setting; check `models_dir` and the stderr tail |
+| `E_WORKER_HANDSHAKE` | worker exit 3 |
+| `E_WORKER_PROTOCOL` | worker exit 2 |
+| `E_WORKER_CRASH` | worker exit 1; the traceback is on stderr |
+| `E_TIMEOUT` | no `ready` within 5 s |
+| `E_DIGEST` | `run.sh` changed after import; rebuild and re-import |
+| `E_ENTRY` | the entry is missing or not executable, usually because the repository or `.venv` moved |
+| `E_PLATFORM` | no manifest row for this CPU architecture; the package declares linux/x86_64 only |
+| `E_STORAGE` | host data directory or settings file problem |
+| `E_AUDIO_DEVICE`, `E_MODEL` | informational errors the worker reported about the microphone or the transcription engine |
+
+Exit codes 3 and 4 put the mod in `disabled` with no automatic restart; start it
+again by hand after fixing the cause.
+
 ## Developer test package (host I6, developer-only)
 
 `src/wake_worker/package/` builds the package the mod host imports and launches
-(host increment I6). It is a **developer-only** package: not distributable.
+(host increment I6). It is a **developer-only** package: not distributable. The
+end-to-end install-and-use path in the Utsuwa administration UI is
+[above](#install-and-use-in-utsuwa-developer-package-local-use).
 
 ```sh
 source env.sh

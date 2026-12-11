@@ -253,6 +253,60 @@ def test_the_builder_writes_nothing_outside_the_requested_package(tmp_path):
     assert sorted(path.name for path in out.iterdir()) == [package.name]
 
 
+# --- what a successful build tells the owner (W-U4) ------------------------
+
+INSTALL_LINES: Final = ("manifest: ", "entry: ", "digest: ", "note: ")
+
+
+def line_index(lines: list[str], prefix: str) -> int:
+    return next(index for index, line in enumerate(lines) if line.startswith(prefix))
+
+
+def test_a_build_prints_the_manifest_to_import_entry_and_digest(tmp_path, capsys):
+    out = tmp_path / "out"
+
+    assert builder.main(["--out", str(out)]) == 0
+
+    stdout = capsys.readouterr().out.splitlines()
+    package = (out / MOD_ID).resolve()
+    manifest_path = package / "manifest.json"
+    entry_path = package / "run.sh"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    digest = hashlib.sha256(entry_path.read_bytes()).hexdigest()
+
+    assert stdout[0] == f"package: {package}"
+    assert f"manifest: {manifest_path}" in stdout, "the path to import is missing"
+    assert f"entry: {entry_path}" in stdout
+    assert f"digest: {digest}" in stdout
+    assert manifest["id"] == MOD_ID and manifest_path.is_file()
+    assert (manifest["platforms"][0]["digest"]) == digest
+    for value in (str(manifest_path), str(entry_path)):
+        assert Path(value).is_absolute() and Path(value).is_file()
+    order = [line_index(stdout, prefix) for prefix in ("package: ",) + INSTALL_LINES]
+    assert order == sorted(order)
+    assert stdout[-1].startswith("note: ")
+    for phrase in (
+        "this machine only",
+        "absolute paths to this repository and its .venv",
+        "rebuild and import it again as an update",
+    ):
+        assert phrase in stdout[-1], phrase
+
+
+def test_a_refused_build_prints_none_of_the_install_lines(tmp_path, capsys):
+    out = tmp_path / "out"
+    package = builder.build(out)
+    (package / "notes.txt").write_bytes(b"developer notes")
+
+    assert builder.main(["--out", str(out)]) == 1
+
+    captured = capsys.readouterr()
+    lines = captured.out.splitlines() + captured.err.splitlines()
+    for prefix in ("package: ",) + INSTALL_LINES:
+        assert not any(line.startswith(prefix) for line in lines), prefix
+    assert "notes.txt" in captured.err
+
+
 # --- no symlink is ever followed, and no half-written package is published --
 
 
