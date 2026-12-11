@@ -44,7 +44,29 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-PROJECT_CACHE: Final = Path(__file__).resolve().parents[5] / ".build-cache" / "wake"
+REPO_ROOT: Final = Path(__file__).resolve().parents[2]
+"""The repository root that holds `pyproject.toml`: `src/wake_worker/models.py`
+is three parents below it (`wake_worker` -> `src` -> the root)."""
+CACHE_DIR_NAME: Final = ".build-cache"
+CACHE_ROOT_ENV: Final = "WAKE_CACHE_ROOT"
+
+
+def project_cache(environ: Mapping[str, str] | None = None) -> Path:
+    """The project cache: `WAKE_CACHE_ROOT` when set and non-empty, else
+    `<repo>/.build-cache/wake`.
+
+    `env.sh` exports `WAKE_CACHE_ROOT` as an absolute path derived from its own
+    directory; an explicit mapping is read exactly the same way, so the variable
+    wins and an empty value never selects an empty cache root. Nothing here
+    defaults to a path outside the repository.
+    """
+    source = os.environ if environ is None else environ
+    if value := source.get(CACHE_ROOT_ENV):
+        return Path(value).expanduser()
+    return REPO_ROOT / CACHE_DIR_NAME / "wake"
+
+
+PROJECT_CACHE: Final = project_cache()
 """The project's SSD cache root: the standalone models fallback, the bench corpus."""
 
 HOST_MODE: Final = "host"
@@ -224,7 +246,7 @@ def resolve_root(
         return under_base(value)
     if hf_home := source.get("HF_HOME"):
         return Path(hf_home).expanduser().parent / DEFAULT_MODELS_DIRNAME
-    return PROJECT_CACHE / DEFAULT_MODELS_DIRNAME
+    return project_cache(source) / DEFAULT_MODELS_DIRNAME
 
 
 def model_dir(spec: ModelSpec, root: str | Path | None = None) -> Path:

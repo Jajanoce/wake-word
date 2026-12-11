@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Final
 
 import numpy as np
 import pytest
@@ -16,6 +17,9 @@ import pytest
 from wake_worker import models
 from wake_worker.bench import corpus, metrics, run
 from wake_worker.detectors import Detection
+
+REPO_ROOT: Final = Path(__file__).resolve().parents[1]
+"""This test file's own repository root, derived without asking the module."""
 
 
 # --- percentile and delay -------------------------------------------------
@@ -246,13 +250,15 @@ def test_parse_args_names_the_five_engine_configs():
 
 def test_the_output_directory_must_stay_in_the_project_cache(tmp_path):
     inside = models.PROJECT_CACHE / "bench" / "unit"
+    # Non-vacuous only while the cache is inside this checkout (D-1): a run
+    # directory in the repository tree itself must be refused.
+    assert models.PROJECT_CACHE.is_relative_to(REPO_ROOT)
     assert run.resolve_out_dir(inside) == inside
 
     with pytest.raises(corpus.BenchPathError):
         run.resolve_out_dir("/tmp/wake-bench")
-    worktree = Path(run.__file__).resolve().parents[3]
     with pytest.raises(corpus.BenchPathError):
-        run.resolve_out_dir(worktree / "bench-out")
+        run.resolve_out_dir(REPO_ROOT / "bench-out")
 
 
 def test_main_refuses_a_forbidden_output_before_writing_anything(tmp_path):

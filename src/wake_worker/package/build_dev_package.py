@@ -45,19 +45,37 @@ import shutil
 import sys
 import tempfile
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 
 HERE: Final = Path(__file__).resolve()
 PACKAGE_SOURCE: Final = HERE.parent
 PROJECT_ROOT: Final = HERE.parents[3]
-"""`repo/tasks/<task>/wake_worker`, the same depth `wake_worker.models` assumes."""
-REPO_ROOT: Final = PROJECT_ROOT.parents[2]
+"""The repository root that holds `pyproject.toml`: `package` -> `wake_worker`
+-> `src` -> the root."""
 SRC_DIR: Final = PROJECT_ROOT / "src"
 TEMPLATE: Final = PACKAGE_SOURCE / "manifest.template.json"
 
 CACHE_DIR_NAME: Final = ".build-cache"
-DEFAULT_OUT: Final = REPO_ROOT / CACHE_DIR_NAME / "wake" / "package"
+CACHE_ROOT_ENV: Final = "WAKE_CACHE_ROOT"
+
+
+def project_cache(environ: Mapping[str, str] | None = None) -> Path:
+    """The cache root `<repo>/.build-cache/wake`, or `WAKE_CACHE_ROOT` when set.
+
+    Duplicated from `wake_worker.models` on purpose: this script is run directly
+    (`python src/wake_worker/package/build_dev_package.py`), so the worker
+    package may not be importable here. `tests/test_package.py` pins both to the
+    same value, so the two derivations cannot drift.
+    """
+    source = os.environ if environ is None else environ
+    if value := source.get(CACHE_ROOT_ENV):
+        return Path(value).expanduser()
+    return PROJECT_ROOT / CACHE_DIR_NAME / "wake"
+
+
+DEFAULT_OUT: Final = project_cache() / "package"
 MOD_ID: Final = "utsuwa.wake"
 ENTRY: Final = "run.sh"
 MANIFEST: Final = "manifest.json"

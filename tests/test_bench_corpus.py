@@ -10,12 +10,16 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
+from typing import Final
 
 import numpy as np
 import pytest
 
 from wake_worker import models
 from wake_worker.bench import corpus
+
+REPO_ROOT: Final = Path(__file__).resolve().parents[1]
+"""This test file's own repository root, derived without asking the module."""
 
 
 def fake_sine(text: str, length_scale: float) -> np.ndarray:
@@ -278,8 +282,12 @@ def test_a_directory_outside_the_project_cache_is_refused(forbidden):
         corpus.resolve_dir(forbidden)
 
 
-def test_the_worktree_itself_is_refused():
-    worktree = Path(corpus.__file__).resolve().parents[3]
+def test_the_repository_tree_itself_is_refused():
+    # Non-vacuous only while the bench cache is inside this checkout (D-1): the
+    # same directory holds no `.build-cache` component, so the refusal is the
+    # one that stops generated audio, results or scratch landing in the tree.
+    assert corpus.CACHE_ROOT.is_relative_to(REPO_ROOT)
+    assert not REPO_ROOT.is_relative_to(corpus.CACHE_ROOT)
 
     with pytest.raises(corpus.BenchPathError):
-        corpus.resolve_dir(worktree)
+        corpus.resolve_dir(REPO_ROOT)

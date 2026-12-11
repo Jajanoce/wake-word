@@ -10,11 +10,16 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import os
 from pathlib import Path
+from typing import Final
 
 import pytest
 
 from wake_worker import fetch_models, models
+
+REPO_ROOT: Final = Path(__file__).resolve().parents[1]
+"""This test file's own repository root, derived without asking `models`."""
 
 
 def make_spec(
@@ -409,3 +414,37 @@ def test_verify_and_ensure_take_an_explicit_root(tmp_path, monkeypatch):
 
     assert models.verify(spec, tmp_path / "cache") == []
     assert models.ensure(spec, root=tmp_path / "cache") == tmp_path / "cache" / "fake"
+
+
+# --- the project cache (D-1) ----------------------------------------------
+
+
+def test_the_project_cache_lives_inside_this_repository():
+    # D-1: the cache is `<repo>/.build-cache/wake`, derived from the directory
+    # that holds `pyproject.toml`. The expected root comes from this test file's
+    # location, not from `models`, so a wrong depth cannot agree with itself.
+    default = REPO_ROOT / ".build-cache" / "wake"
+    override = os.environ.get("WAKE_CACHE_ROOT")
+
+    assert models.project_cache({}) == default
+    assert models.PROJECT_CACHE == (Path(override) if override else default)
+    assert models.PROJECT_CACHE.is_relative_to(REPO_ROOT)
+
+
+def test_the_project_cache_honours_the_wake_cache_root_override(tmp_path):
+    # The variable wins when it is set and non-empty (env.sh exports an absolute
+    # path); an empty value does not select an empty cache root.
+    override = tmp_path / "elsewhere" / "wake"
+
+    assert models.project_cache({"WAKE_CACHE_ROOT": str(override)}) == override
+    assert models.project_cache({"WAKE_CACHE_ROOT": ""}) == (
+        REPO_ROOT / ".build-cache" / "wake"
+    )
+
+
+def test_the_standalone_fallback_is_the_cache_models_directory(tmp_path):
+    # No setting, no variable: `<repo>/.build-cache/wake/models`, so a standalone
+    # launch keeps finding what it already verified.
+    assert models.resolve_root(environ={}, cwd=tmp_path) == (
+        REPO_ROOT / ".build-cache" / "wake" / "models"
+    )

@@ -25,6 +25,7 @@ import numpy as np
 import pytest
 
 import synth
+from wake_worker import models
 from wake_worker import protocol as p
 from wake_worker.settings import MODELS_DIR_DEFAULT
 
@@ -206,6 +207,37 @@ def test_the_builder_refuses_an_output_root_outside_the_build_cache(tmp_path):
     code = builder.main(["--out", str(outside)])
 
     assert code == 1
+    assert not outside.exists(), "a refused build must not create anything"
+
+
+def test_the_builder_default_out_is_the_repository_cache():
+    # D-1: the default is `<repo>/.build-cache/wake/package`, the same cache root
+    # `wake_worker.models` uses. The builder is run directly, so the worker
+    # package may not be importable there: its duplicated derivation is pinned
+    # here, and the expected root comes from this file's own location.
+    override = os.environ.get("WAKE_CACHE_ROOT")
+    default = PROJECT_ROOT / ".build-cache" / "wake"
+
+    assert builder.project_cache({}) == default
+    assert builder.project_cache({}) == models.project_cache({})
+    assert builder.project_cache({}).is_relative_to(PROJECT_ROOT)
+    assert builder.DEFAULT_OUT == (Path(override) if override else default) / "package"
+    assert (builder.project_cache({}) / "package").parts[-3:] == (
+        ".build-cache",
+        "wake",
+        "package",
+    )
+
+
+def test_the_builder_refuses_an_output_root_in_the_tree_outside_the_cache():
+    # The cache guard is not a formality: the repository root has no
+    # `.build-cache` component, so a package built there is refused.
+    outside = PROJECT_ROOT / "package-out"
+
+    assert not outside.is_relative_to(PROJECT_ROOT / ".build-cache")
+    with pytest.raises(builder.BuildError):
+        builder.check_output_root(outside)
+    assert builder.main(["--out", str(outside)]) == 1
     assert not outside.exists(), "a refused build must not create anything"
 
 
