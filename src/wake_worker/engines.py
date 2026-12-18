@@ -32,11 +32,14 @@ handshake, so a missing or corrupt model is a launch failure (exit 4, logged on
 stderr) rather than a protocol event: a worker that cannot listen must never
 claim `ready`.
 
-The real engines share one shape: `VadListener(VadSegmenter(SileroVad()),
-detector)`. Capture always transcribes with Whisper, so a `kws` wake still
-answers `capture` with a Whisper transcript; `whisper` shares the one loaded
-model between its detector and its transcriber. `energy` is the documented
-test-only placeholder and has no transcriber.
+The real engines share one shape: `VadListener(VadSegmenter(SileroVad(),
+SegmenterConfig(min_silence_ms=SEGMENT_MIN_SILENCE_MS)), detector)`. The worker
+closes a wake segment after 1 s of silence instead of the vendored lab default
+(320 ms), so a pause inside a one-breath instruction does not split the segment;
+the bench keeps the lab default. Capture always transcribes with Whisper, so a
+`kws` wake still answers `capture` with a Whisper transcript; `whisper` shares
+the one loaded model between its detector and its transcriber. `energy` is the
+documented test-only placeholder and has no transcriber.
 """
 
 from __future__ import annotations
@@ -48,7 +51,7 @@ from pathlib import Path
 from typing import Final
 
 from . import models
-from .core import SileroVad, VadSegmenter
+from .core import SegmenterConfig, SileroVad, VadSegmenter
 from .detectors import (
     Detector,
     EnergyDetector,
@@ -82,6 +85,8 @@ ENERGY_RMS_THRESHOLD: Final = 0.02
 ENERGY_MIN_DURATION_MS: Final = 100.0
 SEGMENT_MIN_BLOCKS: Final = 4
 SEGMENT_MAX_BLOCKS: Final = 96
+SEGMENT_MIN_SILENCE_MS: Final = 1000
+"""Worker VAD tail silence before a wake segment closes (31 frames = 992 ms)."""
 
 WHISPER_SPECS: Final = {
     "base": models.WHISPER_BASE,
@@ -184,7 +189,8 @@ def _ensure(spec: models.ModelSpec, root: Path) -> Path:
 
 def _vad_listener(detector: Detector) -> Callable[[], Listener]:
     def build() -> Listener:
-        return VadListener(VadSegmenter(SileroVad()), detector)
+        config = SegmenterConfig(min_silence_ms=SEGMENT_MIN_SILENCE_MS)
+        return VadListener(VadSegmenter(SileroVad(), config), detector)
 
     return build
 

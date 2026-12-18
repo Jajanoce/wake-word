@@ -14,9 +14,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+import fake_vad
 from wake_worker import engines, models
+from wake_worker.detectors import Detection
 from wake_worker.engines import Engine, EngineConfigError, EngineSettings, build_engine
-from wake_worker.sources import BLOCK_SAMPLES
+from wake_worker.sources import BLOCK_SAMPLES, SAMPLE_RATE
 
 
 class FakeDetector:
@@ -98,7 +100,9 @@ def fake_stack(monkeypatch):
     monkeypatch.setattr(engines, "WhisperDetector", FakeWhisperDetector)
     monkeypatch.setattr(engines, "WhisperTranscriber", FakeWhisperTranscriber)
     monkeypatch.setattr(engines, "SileroVad", lambda: "vad")
-    monkeypatch.setattr(engines, "VadSegmenter", lambda vad: ("segmenter", vad))
+    monkeypatch.setattr(
+        engines, "VadSegmenter", lambda vad, config=None: ("segmenter", vad)
+    )
     monkeypatch.setattr(engines, "VadListener", FakeListener)
     return {"ensured": ensured, "roots": roots, "kws": kws_instances}
 
@@ -278,6 +282,97 @@ def test_a_standalone_launch_keeps_the_project_cache_root(
     build_engine(EngineSettings(engine="whisper"))
 
     assert fake_stack["roots"] == [models.PROJECT_CACHE / "models"]
+
+
+class RecordingDetector:
+    """Records every finished segment the wired listener sends it."""
+
+    name = "recording"
+
+    def __init__(self) -> None:
+        self.audio: list[np.ndarray] = []
+
+    def detect(self, audio, *, started_at=None):
+        self.audio.append(np.asarray(audio, dtype=np.float32))
+        return Detection(
+            word="Makise", text="Makise", confidence=1.0, latency_ms=0.0
+        )
+
+    def reset(self) -> None:
+        return
+
+
+def wired_listener(monkeypatch, probabilities: list[float]):
+    """The real engine wiring with only the heavy models and VAD scripted."""
+    scripted = fake_vad.ScriptedVad(probabilities)
+    detector = RecordingDetector()
+    monkeypatch.setattr(
+        engines.models,
+        "ensure",
+        lambda spec, download=False, *, root=None: Path("/fake") / spec.name,
+    )
+    monkeypatch.setattr(engines, "WhisperEngine", FakeWhisperEngine)
+    monkeypatch.setattr(engines, "WhisperDetector", lambda *args, **kwargs: detector)
+    monkeypatch.setattr(engines, "WhisperTranscriber", FakeWhisperTranscriber)
+    monkeypatch.setattr(engines, "SileroVad", lambda: scripted)
+    engine = build_engine(EngineSettings(engine="whisper"))
+    return engine.listener_factory(), detector
+
+
+def feed_blocks(listener, stream: list[np.ndarray]) -> list[int]:
+    """Feed blocks and return the indices that produced a detection."""
+    found: list[int] = []
+    for index, block in enumerate(stream):
+        detection = listener.feed(
+            block, now=1000.0 + (index + 1) * BLOCK_SAMPLES / SAMPLE_RATE
+        )
+        if detection is not None:
+            found.append(index)
+    return found
+
+
+def test_the_worker_segmenter_keeps_an_800ms_pause_inside_one_segment(monkeypatch):
+    # 10 blocks of speech, an 800 ms (25-block) sub-threshold pause, another 10
+    # blocks of speech and sustained silence: the pause must not split the phrase
+    # and instruction, and the eventual close must carry both bursts in one call.
+    probabilities = (
+        [0.02] * 10
+        + [0.95] * 10
+        + [0.02] * 25
+        + [0.95] * 10
+        + [0.02] * 31
+    )
+    listener, detector = wired_listener(monkeypatch, probabilities)
+    silence = np.zeros(BLOCK_SAMPLES, dtype=np.float32)
+    first = np.full(BLOCK_SAMPLES, 0.1, dtype=np.float32)
+    second = np.full(BLOCK_SAMPLES, 0.2, dtype=np.float32)
+    stream = [silence] * 10 + [first] * 10 + [silence] * 25 + [second] * 10
+    stream += [silence] * 31
+
+    found = feed_blocks(listener, stream)
+
+    assert found == [85]
+    assert len(detector.audio) == 1
+    segment = detector.audio[0]
+    assert np.any(segment == first[0])
+    assert np.any(segment == second[0])
+
+
+def test_the_worker_segmenter_closes_after_exactly_31_silent_frames(monkeypatch):
+    # 1000 ms at 32 ms per frame is 31 frames (992 ms): 30 silent blocks must
+    # leave the segment open and the 31st closes it.
+    probabilities = [0.95] * 10 + [0.02] * 31
+    listener, detector = wired_listener(monkeypatch, probabilities)
+    speech = np.full(BLOCK_SAMPLES, 0.1, dtype=np.float32)
+    silence = np.zeros(BLOCK_SAMPLES, dtype=np.float32)
+    stream = [speech] * 10 + [silence] * 31
+
+    found = feed_blocks(listener, stream)
+
+    # Speech blocks are 0..9 and the 31st silent block is index 40, so index 39
+    # (30 silent frames) is still inside the open segment.
+    assert found == [40]
+    assert len(detector.audio) == 1
 
 
 def test_energy_keeps_the_test_placeholder_and_needs_no_model(monkeypatch):

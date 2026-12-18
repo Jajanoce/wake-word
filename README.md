@@ -298,7 +298,9 @@ tests the selected model and loads the real engine at launch. A capture with the
 `energy` engine has no transcriber, so it answers `error{E_MODEL}` exactly as
 before; `kws` and `whisper` captures transcribe with Whisper.
 - Capture endpointing uses a fixed block-RMS threshold
-(`worker.CAPTURE_SILENCE_RMS`), not a VAD.
+(`worker.CAPTURE_SILENCE_RMS`), not a VAD; once speech has been seen, silence
+closes the recording after `capture_tail_silence_s` (default 1.0 s, 32 blocks
+= 1.024 s), with `capture_max_s` (default 8 s) as the hard cap.
 - The first CUDA inference after a fresh boot can be several hundred milliseconds
 longer: CTranslate2 4.9.2 ships the sm_120 kernels but the driver still pays its
 one-time module/JIT load.
@@ -544,7 +546,9 @@ zipformer, CPU only) and `WhisperDetector` (faster-whisper over one VAD segment)
 `src/wake_worker/engines.py` turns the `WAKE_*` environment into a listener
 factory plus the capture transcriber, and verifies/loads the model before the
 handshake. The real engines share one listener shape:
-`VadListener(VadSegmenter(SileroVad()), detector)`. Capture always transcribes
+`VadListener(VadSegmenter(SileroVad(), SegmenterConfig(min_silence_ms=1000)),
+detector)`: the worker closes a wake segment after 1 s of silence (while the
+bench keeps the vendored 320 ms lab default). Capture always transcribes
 with Whisper: a `kws` wake loads the configured Whisper model too, so
 `capture` → `propose_transcript` works after a keyword wake. The `whisper` engine
 loads exactly one model and shares it between its detector and its transcriber.
@@ -700,9 +704,12 @@ lease, a transcript that contains only the wake phrase, or `WAKE_HANDOFF=off`.
 Pause, revoke and a new lease discard the remembered segment, and taking it
 consumes it, so one detection can never answer two captures. Trade-off: the
 instruction is transcribed from the same VAD segment, so a pause longer than the
-VAD minimum silence (320 ms) between the phrase and the instruction splits them
-and the normal recording path applies. The forwarded instruction is normalized
-(lowercase, accents folded, punctuation collapsed to spaces).
+worker VAD minimum silence (1000 ms, `engines.SEGMENT_MIN_SILENCE_MS`) between
+the phrase and the instruction splits them and the normal recording path
+applies. Waiting 1 s of tail silence instead of the vendored 320 ms lab default
+lets an 800 ms pause stay inside the segment, at the cost of about 680 ms more
+delay before `wake_detected` in this path. The forwarded instruction is
+normalized (lowercase, accents folded, punctuation collapsed to spaces).
 
 ## Engine bench (D-W2, S5)
 
@@ -769,7 +776,9 @@ Importing it is light: `faster_whisper` and `onnxruntime` are imported only when
 - `segmenter.py` — `SegmenterConfig` (legacy thresholds: 0.50/0.35, 96 ms of
   speech, 320 ms of silence, 600 ms pre-roll, 400 ms post-roll, 15 s max) and
   `VadSegmenter.feed(block, now) -> Segment | None`, which closes a segment on
-  silence or at the maximum length and cuts it out of the ring buffer. After a
+  silence or at the maximum length and cuts it out of the ring buffer. The
+  worker wires it with `min_silence_ms=1000` (1 s) so shorter pauses stay in one
+  wake segment; the bench keeps the 320 ms lab default. After a
   forced max-length split the next segment starts at the cut instead of
   replaying its pre-roll, so no audio reaches the detector twice; the trade-off
   is that a phrase straddling the split can be missed, which the 15 s cap makes

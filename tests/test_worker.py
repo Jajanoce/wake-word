@@ -12,7 +12,9 @@ from __future__ import annotations
 import dataclasses
 import logging
 import struct
+import threading
 import time
+from collections import deque
 
 import numpy as np
 import pytest
@@ -134,6 +136,85 @@ def energy_listener() -> SimpleSegmentListener:
     )
 
 
+class ControlledSource:
+    """A live source whose blocks the test releases explicitly.
+
+    Unlike the scripted source, an empty queue returns None (no block yet) instead
+    of an idle silence block, so capture boundaries are exact block counts with no
+    race against the worker loop.
+    """
+
+    name = "controlled"
+    finite = False
+
+    def __init__(self) -> None:
+        self._blocks: deque[np.ndarray] = deque()
+        self._condition = threading.Condition()
+        self._open = False
+        self._idle = False
+        self.open_count = 0
+        self.close_count = 0
+
+    @property
+    def is_open(self) -> bool:
+        return self._open
+
+    def open(self) -> None:
+        with self._condition:
+            if self._open:
+                raise SourceError("source is already open")
+            self._open = True
+            self.open_count += 1
+            self._idle = False
+            self._condition.notify_all()
+
+    def close(self) -> None:
+        with self._condition:
+            if not self._open:
+                return
+            self._open = False
+            self.close_count += 1
+            self._blocks.clear()
+            self._condition.notify_all()
+
+    def feed(self, block: np.ndarray) -> None:
+        with self._condition:
+            self._blocks.append(np.asarray(block, dtype=np.float32))
+            self._idle = False
+            self._condition.notify_all()
+
+    def feed_audio(self, samples: np.ndarray) -> None:
+        data = np.asarray(samples, dtype=np.float32)
+        for start in range(0, data.size, BLOCK_SAMPLES):
+            chunk = data[start : start + BLOCK_SAMPLES]
+            if chunk.size < BLOCK_SAMPLES:
+                chunk = np.pad(chunk, (0, BLOCK_SAMPLES - chunk.size))
+            self.feed(chunk)
+
+    def read(self) -> np.ndarray | None:
+        with self._condition:
+            if not self._open:
+                raise SourceError("read() on a closed source")
+            if not self._blocks:
+                self._idle = True
+                self._condition.notify_all()
+                self._condition.wait_for(
+                    lambda: bool(self._blocks) or not self._open, timeout=0.005
+                )
+                if not self._open or not self._blocks:
+                    return None
+            block = self._blocks.popleft()
+            self._idle = False
+            return block
+
+    def wait_idle(self, timeout: float = 2.0) -> None:
+        with self._condition:
+            if not self._condition.wait_for(
+                lambda: self._idle or not self._open, timeout
+            ):
+                raise AssertionError("the worker did not drain the queued audio")
+
+
 class Rig:
     """One fake host, one worker, one scripted audio factory."""
 
@@ -145,11 +226,14 @@ class Rig:
         listener_factory: object | None = None,
         fail_opens: int = 0,
         finite_sources: bool = True,
+        source_factory: object | None = None,
     ) -> None:
         self.host = FakeHost()
-        self.sources = SourceRig(
-            events=self.host.events, fail_opens=fail_opens, finite=finite_sources
-        )
+        if source_factory is None:
+            source_factory = SourceRig(
+                events=self.host.events, fail_opens=fail_opens, finite=finite_sources
+            )
+        self.sources = source_factory
         self.config = config if config is not None else CAPTURE_CONFIG
         self.clock = FakeClock()
         self.worker = Worker(
@@ -686,6 +770,100 @@ def test_capture_transcribes_under_the_current_lease(rig_factory):
     assert len(transcriber.audio) == 1
     assert transcriber.audio[0].size >= BLOCK_SAMPLES
     assert rig.sources.last.is_open is True
+
+
+def test_default_capture_tail_keeps_an_800ms_pause_inside_one_utterance(rig_factory):
+    # The real default WorkerConfig (handoff off) must not cut the instruction at
+    # an 800 ms pause: 16 blocks of speech, 25 blocks of silence, 32 blocks of
+    # speech and 32 blocks of trailing silence are one 105-block capture.
+    config = WorkerConfig(handoff_enabled=False)
+    transcriber = FakeTranscriber()
+    source = ControlledSource()
+    rig = rig_factory(
+        config=config,
+        transcriber=transcriber,
+        source_factory=lambda device: source,
+    )
+    rig.handshake()
+    rig.listen(1)
+    rig.host.capture()
+    assert rig.host.expect("status")["state"] == "capturing"
+
+    first = synth.speech_like(1.0, amp=0.3)[: 16 * BLOCK_SAMPLES]
+    pause = np.zeros(25 * BLOCK_SAMPLES, dtype=np.float32)
+    second = synth.speech_like(2.0, amp=0.5)[: 32 * BLOCK_SAMPLES]
+    tail = np.zeros(32 * BLOCK_SAMPLES, dtype=np.float32)
+    expected = np.concatenate([first, pause, second, tail])
+    source.feed_audio(expected)
+    source.wait_idle()
+
+    transcript = rig.host.expect("propose_transcript")
+    assert transcript["lease"] == 1
+    assert transcript["text"] == "hola makise"
+    assert rig.host.expect("status")["state"] == "listening"
+    assert len(transcriber.audio) == 1
+    captured = transcriber.audio[0]
+    assert captured.size == 105 * BLOCK_SAMPLES
+    assert np.array_equal(captured, expected)
+    second_start = (16 + 25) * BLOCK_SAMPLES
+    assert np.any(captured[second_start : second_start + 32 * BLOCK_SAMPLES] != 0)
+
+
+def test_default_capture_closes_after_exactly_32_silent_blocks(rig_factory):
+    # 1.0 s of tail silence is 32 blocks (1.024 s): 31 silent blocks stay inside
+    # the capture, and the 32nd closes it with the speech plus all 32 blocks.
+    config = WorkerConfig(handoff_enabled=False)
+    transcriber = FakeTranscriber()
+    source = ControlledSource()
+    rig = rig_factory(
+        config=config,
+        transcriber=transcriber,
+        source_factory=lambda device: source,
+    )
+    rig.handshake()
+    rig.listen(1)
+    rig.host.capture()
+    assert rig.host.expect("status")["state"] == "capturing"
+
+    speech = synth.speech_like(1.0)[: 10 * BLOCK_SAMPLES]
+    silence = np.zeros(32 * BLOCK_SAMPLES, dtype=np.float32)
+    source.feed_audio(np.concatenate([speech, silence[: 31 * BLOCK_SAMPLES]]))
+    source.wait_idle()
+    rig.host.expect_nothing(0.1)
+
+    source.feed(silence[31 * BLOCK_SAMPLES :])
+    source.wait_idle()
+    transcript = rig.host.expect("propose_transcript")
+    assert transcript["lease"] == 1
+    assert rig.host.expect("status")["state"] == "listening"
+    assert len(transcriber.audio) == 1
+    captured = transcriber.audio[0]
+    assert captured.size == (10 + 32) * BLOCK_SAMPLES
+    assert np.array_equal(captured, np.concatenate([speech, silence])[: captured.size])
+
+
+def test_default_capture_still_stops_at_the_8s_cap_without_speech(rig_factory):
+    config = WorkerConfig(handoff_enabled=False)
+    transcriber = FakeTranscriber()
+    source = ControlledSource()
+    rig = rig_factory(
+        config=config,
+        transcriber=transcriber,
+        source_factory=lambda device: source,
+    )
+    rig.handshake()
+    rig.listen(1)
+    rig.host.capture()
+    assert rig.host.expect("status")["state"] == "capturing"
+
+    source.feed_audio(np.zeros(250 * BLOCK_SAMPLES, dtype=np.float32))
+    source.wait_idle()
+
+    transcript = rig.host.expect("propose_transcript")
+    assert transcript["lease"] == 1
+    assert rig.host.expect("status")["state"] == "listening"
+    assert len(transcriber.audio) == 1
+    assert transcriber.audio[0].size == 250 * BLOCK_SAMPLES
 
 
 def test_capture_without_a_lease_is_discarded(rig_factory):

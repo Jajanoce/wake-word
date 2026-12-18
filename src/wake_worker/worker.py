@@ -110,7 +110,8 @@ class WorkerConfig:
     placeholder ignores it, and a real engine gets it from the factory."""
     hello_timeout_s: float = 10.0
     capture_max_s: float = 8.0
-    capture_tail_silence_s: float = 0.7
+    capture_tail_silence_s: float = 1.0
+    """Post-speech silence that closes a recording capture (32 blocks = 1.024 s)."""
     rearm_cooldown_s: float = 3.0
     handoff_enabled: bool = True
     """Reuse the detected wake segment for capture (T7); `WAKE_HANDOFF=off`."""
