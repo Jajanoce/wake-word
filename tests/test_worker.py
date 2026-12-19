@@ -301,7 +301,7 @@ def test_handshake_answers_ready_then_paused(rig_factory):
     assert ready == {
         "type": "ready",
         "protocol": 1,
-        "mod_id": "utsuwa.wake",
+        "mod_id": "modora.wake",
         "generation": 7,
         "session_token": SESSION_TOKEN,
         "capabilities": ["audio.frames", "conversation.intent", "status.publish"],

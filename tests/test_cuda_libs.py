@@ -8,6 +8,7 @@ real site-packages.
 
 from __future__ import annotations
 
+import ctypes
 import os
 from pathlib import Path
 
@@ -112,3 +113,45 @@ def test_preload_loads_each_resolved_path_once(tmp_path):
 
     assert len(result) == 1
     assert len(calls) == 1, f"the same resolved file was loaded twice: {calls!r}"
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [None, "libcublas.so.12", "libcublasLt.so.12"],
+    ids=["both-present", "missing-cublas", "missing-cublasLt"],
+)
+def test_runtime_check_requires_both_cublas_sonames(missing):
+    calls: list[str] = []
+
+    def load(soname: str):
+        calls.append(soname)
+        if soname == missing:
+            raise OSError(f"{soname}: cannot open shared object file")
+        return object()
+
+    if missing is None:
+        assert cuda_libs.check_cuda_runtime(loader=load) is None
+    else:
+        with pytest.raises(cuda_libs.CudaLibraryError) as raised:
+            cuda_libs.check_cuda_runtime(loader=load)
+        assert missing in str(raised.value)
+        assert "cannot open shared object file" in str(raised.value)
+    assert calls == ["libcublas.so.12", "libcublasLt.so.12"]
+
+
+def test_runtime_check_default_loader_uses_ctypes_cdll_by_soname(monkeypatch):
+    calls: list[tuple[str, object]] = []
+
+    def load(soname: str, *args, **kwargs):
+        calls.append((soname, kwargs.get("mode", args[0] if args else None)))
+        return object()
+
+    monkeypatch.setattr(cuda_libs.ctypes, "CDLL", load)
+
+    cuda_libs.check_cuda_runtime()
+
+    assert [soname for soname, _ in calls] == [
+        "libcublas.so.12",
+        "libcublasLt.so.12",
+    ]
+    assert all(mode == ctypes.RTLD_GLOBAL for _, mode in calls)

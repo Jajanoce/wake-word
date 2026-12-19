@@ -9,6 +9,7 @@ engine-specific tests and the end-to-end run.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 from pathlib import Path
 
 import numpy as np
@@ -269,6 +270,55 @@ def test_a_host_settings_file_ignores_the_developer_environment(
     build_engine(EngineSettings(engine="whisper", source="file"))
 
     assert fake_stack["roots"] == [tmp_path / "models"]
+
+
+def test_kws_resolves_each_model_spec_separately_with_host_default_fallback(
+    tmp_path, monkeypatch
+):
+    cwd, xdg = tmp_path / "data", tmp_path / "xdg"
+
+    def tiny(name, payload):
+        file = models.ModelFile("model.onnx", len(payload), hashlib.sha256(payload).hexdigest())
+        return models.ModelSpec(name, "owner/tiny", "0" * 40, (file,)), payload
+
+    def put(root, spec, payload):
+        directory = root / spec.name
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "model.onnx").write_bytes(payload)
+
+    kws, kws_bytes = tiny("kws", b"kws-model")
+    whisper, whisper_bytes = tiny("whisper-small", b"whisper-model")
+    # KWS is in the cwd's primary root; Whisper only exists in the user fallback.
+    put(cwd / "models", kws, kws_bytes)
+    put(xdg / "modora-wake-word" / "models", whisper, whisper_bytes)
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr(engines.models, "KWS", kws)
+    monkeypatch.setattr(engines, "WHISPER_SPECS", {"small": whisper, "base": whisper})
+    seen: dict[str, Path] = {}
+
+    def kws_detector(model_dir, phrase="Makise"):
+        seen["kws"] = Path(model_dir)
+        return FakeDetector(model_dir, phrase)
+
+    FakeWhisperEngine.instances = []
+    FakeWhisperTranscriber.instance = None
+    patches = {
+        "KwsDetector": kws_detector,
+        "WhisperEngine": FakeWhisperEngine,
+        "WhisperDetector": FakeWhisperDetector,
+        "WhisperTranscriber": FakeWhisperTranscriber,
+        "SileroVad": lambda: "vad",
+        "VadSegmenter": lambda vad, config=None: ("segmenter", vad),
+        "VadListener": FakeListener,
+    }
+    for name, fake in patches.items():
+        monkeypatch.setattr(engines, name, fake)
+    build_engine(EngineSettings(engine="kws", source="file"))
+    assert seen["kws"] == cwd / "models" / "kws"
+    assert FakeWhisperEngine.instances[0].model_dir == (
+        xdg / "modora-wake-word" / "models" / "whisper-small"
+    )
 
 
 def test_a_standalone_launch_keeps_the_project_cache_root(

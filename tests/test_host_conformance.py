@@ -303,14 +303,13 @@ def test_closed_key_sets_reject_an_unknown_field(manifest, rule, change):
     refused(manifest, change, rule)
 
 
-@pytest.mark.parametrize("value", ["utsuwa.wake", "utsuwa", ".utsuwa.wake", "utsuwa..wake",
-                                   "Utsuwa.wake", "utsuwa.wake-", "utsuwa.wake ",
+@pytest.mark.parametrize("value", ["modora.wake", "modora", ".modora.wake", "modora..wake",
+                                   "Modora.wake", "modora.wake-", "modora.wake ",
                                    "a." + "b" * 254,
-                                   pytest.param("utsuwa.wake\n", id="last-label-newline")])
+                                   pytest.param("modora.wake\n", id="last-label-newline")])
 def test_the_id_is_the_ready_mod_id_and_a_v1_id(manifest, value):
-    if value == "utsuwa.wake":
-        assert manifest["id"] == ready_frame().mod_id == settings_module.MOD_ID
-        assert manifest["id"] == "utsuwa.wake"
+    if value == "modora.wake":
+        assert manifest["id"] == ready_frame().mod_id == settings_module.MOD_ID == "modora.wake"
     else:
         refused(manifest, lambda m: m.update(id=value), "E_ID")
 
@@ -474,7 +473,7 @@ def test_the_host_launch_settings_document_is_accepted(manifest, tmp_path):
                              whisper_model="base", device="cpu", handoff=False,
                              dev_wav_path="audio/dev.wav", models_dir="models")
     assert document == (
-        b'{"modId":"utsuwa.wake","schemaVersion":1,"values":{"dev_wav_path":"audio/dev.wav",'
+        b'{"modId":"modora.wake","schemaVersion":1,"values":{"dev_wav_path":"audio/dev.wav",'
         b'"device":"cpu","engine":"kws","handoff":false,"models_dir":"models",'
         b'"phrase":"Despierta","whisper_model":"base"}}'
     )
@@ -514,7 +513,7 @@ def test_an_empty_phrase_and_models_dir_follow_the_worker_loader(manifest, tmp_p
                  id="extra-key"),
     pytest.param(lambda raw: raw.replace(b'"schemaVersion":1', b'"schemaVersion":2'),
                  id="schema-version"),
-    pytest.param(lambda raw: raw.replace(b'"modId":"utsuwa.wake"', b'"modId":"utsuwa.other"'),
+    pytest.param(lambda raw: raw.replace(b'"modId":"modora.wake"', b'"modId":"modora.other"'),
                  id="mod-id"),
     pytest.param(duplicate_phrase_key, id="duplicate-key"),
 ])

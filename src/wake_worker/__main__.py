@@ -1,10 +1,14 @@
 """`python -m wake_worker`: the process entry point behind the seam (S6/S7/S8).
 
-stdout belongs to the protocol from the first statement: `claim_stdout_for_protocol`
-takes the pipe before anything else, so logging and stray library writes land on
-stderr. Settings arrive from `launch-settings.json` in the cwd (the host's file)
-and, when that file is missing or invalid, from the `WAKE_*` developer
-environment; argv is never read for behavior.
+With no arguments (the host launch, argv = [entry]) stdout belongs to the
+protocol from the first statement: `claim_stdout_for_protocol` takes the pipe
+before anything else, so logging and stray library writes land on stderr.
+Settings arrive from `launch-settings.json` in the cwd (the host's file) and,
+when that file is missing or invalid, from the `WAKE_*` developer environment;
+this seam path never reads argv for behavior and never touches the network.
+An explicit manual subcommand (`wake-worker fetch-models ...`) is dispatched
+before claiming stdout or loading settings/engines; unknown arguments fail
+cleanly on stderr with stdout empty and never start the seam.
 
 Engine selection happens before the handshake. A bad setting or a model that is
 missing or does not verify is a launch failure: one `error` line on stderr and
@@ -17,7 +21,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Final
 
 from .engines import EngineConfigError, EngineSettings, build_engine
@@ -81,7 +85,12 @@ def make_source_factory(dev_wav: str | None) -> Callable[[str], FrameSource]:
     return build
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments:
+        from . import fetch_models
+
+        return fetch_models.cli(arguments)
     protocol_fd = claim_stdout_for_protocol()
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format=LOG_FORMAT)
     transport = StdioTransport(0, protocol_fd)

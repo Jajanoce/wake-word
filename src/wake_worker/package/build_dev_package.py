@@ -1,6 +1,6 @@
 """Build the developer-only test package for the mod host (seam §11, A.3).
 
-Generates one package directory under `<repo>/.build-cache/wake/package/utsuwa.wake/`:
+Generates one package directory under `<repo>/.build-cache/wake/package/modora.wake/`:
 
 | file | content |
 |---|---|
@@ -81,7 +81,7 @@ def project_cache(environ: Mapping[str, str] | None = None) -> Path:
 
 
 DEFAULT_OUT: Final = project_cache() / "package"
-MOD_ID: Final = "utsuwa.wake"
+MOD_ID: Final = "modora.wake"
 ENTRY: Final = "run.sh"
 MANIFEST: Final = "manifest.json"
 ARCHES: Final = ("x86_64", "aarch64")

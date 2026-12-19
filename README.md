@@ -71,7 +71,7 @@ constant or field can drift silently.
 | §8 shutdown: `quit` → `status{stopped}` → exit 0 | conforms; grace and the signals are host-side |
 | §9 stderr: logs only; `WAKE_*` output is a Wake Word convention, not a seam requirement | conforms |
 | §10 host-side parameters (handshake timeout, `ping` cadence, grace, capture timeout) | not fixed by the spec; the worker owns `hello_timeout_s` and answers `ping` at once |
-| §11 manifest v2 | the developer package (`src/wake_worker/package/`) carries the manifest with id `utsuwa.wake` = `ready.mod_id`, one `linux` platform row and the digest of its entry |
+| §11 manifest v2 | the developer package (`src/wake_worker/package/`) carries the manifest with id `modora.wake` = `ready.mod_id`, one `linux` platform row and the digest of its entry |
 | §12 and Appendix A: the 17 golden vectors | reproduced byte for byte, including the `ready`/`pong`/`lease_released` frames the worker emits |
 
 The seam carries **no settings**: the host writes `launch-settings.json` into the
@@ -92,8 +92,10 @@ those mod-side choices open (§14).
 
 `python -m wake_worker` speaks the seam on stdout. Settings come from a file the
 host writes (`launch-settings.json`, below) and, only as a developer fallback
-when that file is missing or invalid, from the environment. argv is never read
-for behavior.
+when that file is missing or invalid, from the environment. With no arguments
+(argv = the entry only) argv is never read for behavior and the seam never
+touches the network; the explicit `wake-worker fetch-models ...` subcommand never
+starts the seam (see [Release package](#release-package-linux-x86_64)).
 
 ### Microphone backend
 
@@ -154,7 +156,7 @@ The host writes one JSON document into the package data directory, which is the
 worker's cwd, before every launch:
 
 ```json
-{"schemaVersion": 1, "modId": "utsuwa.wake", "values": {"phrase": "Makise"}}
+{"schemaVersion": 1, "modId": "modora.wake", "values": {"phrase": "Makise"}}
 ```
 
 The worker reads exactly `<cwd>/launch-settings.json` -- a relative path, no
@@ -162,7 +164,7 @@ other location, no search upwards, and **no hot reload** (a change needs a
 restart). The host's own `settings.json` in the same directory is host-internal
 and is never read or written by the worker. The envelope is strict: only
 `schemaVersion`, `modId` and `values`, with `schemaVersion` exactly `1` and
-`modId` exactly `utsuwa.wake`. Every `values` key is optional inside a valid
+`modId` exactly `modora.wake`. Every `values` key is optional inside a valid
 file:
 
 | key | type | default | meaning |
@@ -170,18 +172,23 @@ file:
 | `phrase` | string, up to 64 characters after trim; empty or whitespace-only means the default | `"Makise"` | S6 wake phrase |
 | `engine` | `whisper`, `kws` | `"whisper"` | wake engine; `energy` is accepted for tests only and never advertised |
 | `whisper_model` | `base`, `small` | `"small"` | CTranslate2 model for the Whisper engine and every capture |
-| `device` | `auto`, `cpu`, `cuda` | `"auto"` | `auto` tries CUDA `float16` and falls back to CPU `int8` |
+| `device` | `auto`, `cpu`, `cuda` | `"auto"` | `auto` verifies the CUDA runtime (preload plus both cuBLAS sonames) before choosing CUDA `float16`; a runtime or first-inference CUDA failure falls back to CPU `int8` |
 | `handoff` | JSON boolean | `true` | reuse the detected wake segment for `capture` (T7) |
 | `dev_wav_path` | string | `""` | developer-only WAV source instead of the microphone; `""` uses the lease's `device` |
-| `models_dir` | string | `"models"` | models root; absolute, or relative to the cwd. `"models"` is `<cwd>/models` (`data/<id>/models`) in host mode; `""` is accepted and means the same default |
+| `models_dir` | string | `"models"` | models root; absolute or cwd-relative. Host defaults `"models"` (or `""`) try `<cwd>/models` then the fixed per-user folder (see [Where the models live](#where-the-models-live)); any explicit custom path (including `./models`) is strict, no fallback |
 
 `models_dir` is this worker's addition to the supervisor's list of settings: the
 seam's launch environment carries no `HF_HOME`, so the host has to be able to say
 where the downloaded models live. The host never downloads models: fetching is a
-manual developer step (`python -m wake_worker.fetch_models ...`, below). A host
-purge deletes `data/<id>`, including a `<cwd>/models`, so models that must
-survive a purge normally live outside the data directory via an absolute
-`models_dir`.
+manual step (`./wake-worker fetch-models ...` in the release binary, or
+`python -m wake_worker.fetch_models ...` from source, below). The release
+binary defaults to a fixed user folder outside the release and data directory:
+`~/.local/share/modora-wake-word/models` (standard POSIX) or
+`$XDG_DATA_HOME/modora-wake-word/models` when `XDG_DATA_HOME` is absolute and
+non-empty. A host purge deletes `data/<id>`, including a `<cwd>/models`, but not
+paths outside it. Only the standard POSIX `~/.local/share/modora-wake-word/models`
+is found automatically by the default `models_dir`; a custom XDG base needs the
+printed base as `models_dir` (see [Where the models live](#where-the-models-live)).
 
 Precedence: a **valid file** wins over the `WAKE_*` **environment**, which wins
 over the **safe defaults**. One unknown key at any level, a wrong type, a wrong
@@ -196,28 +203,51 @@ setting.
 
 ### Where the models live
 
-A valid `launch-settings.json` selects **host mode**:
+A valid `launch-settings.json` selects **host mode**. With default `models_dir`
+(`"models"` or `""`), each model (`kws` and Whisper independently) verifies
+`<cwd>/models` (`data/<id>/models`) first; only if missing or invalid there does
+it fall back to the fixed per-user folder: absolute non-empty `XDG_DATA_HOME`
+(`$XDG_DATA_HOME/modora-wake-word/models`), else absolute non-empty `HOME`
+(`$HOME/.local/share/modora-wake-word/models`), else POSIX `pwd` home
+(`pwd.getpwuid(os.getuid()).pw_dir`) for `~/.local/share/modora-wake-word/models`.
+A failed or relative lookup fails closed naming `<cwd>/models`. Any other
+`models_dir` (including `./models`) is strict: only that path, no fallback;
+invalid in both default locations fails closed (exit 4) without network.
 
-1. the `models_dir` setting (absolute, or relative to the cwd), with default
-   `"models"` and `""` accepted as that same default -> `<cwd>/models`
-   (`data/<id>/models`), whether or not that directory exists yet.
+Mod Host uses `env_clear()`, so a `XDG_DATA_HOME` set only in your terminal
+during `fetch-models` is invisible to the worker: automatic discovery means the
+standard POSIX `~/.local/share/modora-wake-word/models` (from `HOME` or the POSIX
+home). If fetch used a custom `XDG_DATA_HOME`/override, set `models_dir` to the
+printed base unless it is that standard path; an `XDG_DATA_HOME` in the launch
+environment is honored.
 
 Host mode **ignores** `WAKE_MODELS_DIR` and `HF_HOME`: the host launches the
 worker with an empty environment, so its file is the only settings source. A
 missing model fails closed on the named root, and exit 4 names it.
 
 Without a valid file the worker is a **standalone** launch: no file, an invalid
-file, the fetch CLI, or a developer environment run. Its pre-T8a precedence is
-unchanged:
+file, or a developer environment run. Its pre-T8a precedence is unchanged:
 
 1. `WAKE_MODELS_DIR`;
 2. the `models` sibling of `HF_HOME` when that is set;
 3. the project cache `.build-cache/wake/models`.
 
+The release binary's manual `fetch-models` CLI is the one exception to that
+standalone precedence: for a frozen binary the order is `--models-dir`,
+`WAKE_MODELS_DIR`, then a fixed user folder outside the release,
+`$XDG_DATA_HOME/modora-wake-word/models` when `XDG_DATA_HOME` is an absolute
+non-empty path, else `$HOME/.local/share/modora-wake-word/models` when `HOME`
+is absolute and non-empty. `WAKE_CACHE_ROOT` and `HF_HOME` never redirect the
+frozen CLI, and with no usable location it fails as a usage error (exit 2,
+stderr asks for `--models-dir`, stdout empty) before writing or downloading
+anything. The subcommand prints the final absolute base once on stdout as
+`Models base (models_dir): <path>`; use that printed base as `models_dir` for a
+custom folder or an override the host will not see (see [Where the models live](#where-the-models-live)). Source
+`python -m wake_worker.fetch_models` and no-argument worker runs keep the
+repository cache and seam settings.
 The mode decides, never directory existence: an existing empty `<cwd>/models`
-is ignored without a settings file, a valid file fails closed on `<cwd>/models`
-when the model is missing there, and an invalid file logs one `settings:` line
-and falls back to the standalone behavior.
+is ignored without a settings file, a valid file follows the host rule, and an
+invalid file logs one `settings:` line and falls back to the standalone behavior.
 
 ### Developer environment (fallback)
 
@@ -229,7 +259,7 @@ They apply only when `launch-settings.json` is absent or invalid:
 | --- | --- |
 | `WAKE_ENGINE` | `whisper` (default), `kws`, or `energy`. `whisper` transcribes each VAD segment; `kws` is the opt-in low-power streaming sherpa-onnx keyword spotter; `energy` is the test-only placeholder. |
 | `WAKE_WHISPER_MODEL` | `small` (default) or `base`: which pinned CTranslate2 Whisper model the Whisper engine and every capture transcriber use. |
-| `WAKE_DEVICE` | `auto` (default), `cpu`, or `cuda`. `auto` tries CUDA and falls back to CPU `int8`; an explicit device never falls back. |
+| `WAKE_DEVICE` | `auto` (default), `cpu`, or `cuda`. `auto` verifies the CUDA runtime before choosing CUDA `float16` and falls back to CPU `int8` on a runtime or first-inference CUDA failure; an explicit device never falls back. |
 | `WAKE_PHRASE` | S6 wake phrase; defaults to `Makise`. It reaches both real engines, and each derives its hint prompt from it (`Vocabulario: Makise.`). The energy placeholder ignores it. |
 | `WAKE_DEV_WAV` | Developer-only audio: a 16 kHz mono 16-bit WAV replayed block by block through `WavFileSource`. Unset means the lease's `device` selects the microphone backend (see [Microphone backend](#microphone-backend)). |
 | `WAKE_HANDOFF` | `on` (default) or `off`: answer `capture` from the VAD segment that produced the wake (one-breath «Makise, abre la ventana») instead of recording a second utterance. Note the file uses a JSON boolean, the variable `on`/`off`. See [Wake-utterance handoff](#wake-utterance-handoff-t7). |
@@ -242,8 +272,9 @@ The host launches the process with an **empty** environment (`env_clear()`: no
 directory (spec Addendum A.3). Nothing the worker needs comes from a variable:
 the settings file is relative to the cwd, every configured path is absolute or
 cwd-relative, and the models root comes from `launch-settings.json` (host mode:
-its `models_dir`, default `models` = `data/<id>/models`) or, without that file,
-from the standalone project cache. `XDG_RUNTIME_DIR` is derived and validated
+its `models_dir`, default `models` applying the fallback above; the POSIX home
+needs no variable) or, without that file, from the standalone project cache.
+`XDG_RUNTIME_DIR` is derived and validated
 in-process when it is absent (see [Microphone backend](#microphone-backend)), so
 it is never required from the environment.
 `HOME`, `PATH`,
@@ -350,9 +381,12 @@ directory, one subdirectory per model:
 <models_dir>/kws/                 # optional, only for engine kws
 ```
 
-The `models_dir` setting defaults to `models`, which the host resolves to
-`<package data directory>/models`; a purge of the mod deletes it, so prefer an
-absolute `models_dir` outside that data directory.
+The `models_dir` setting defaults to `models`: host mode checks
+`<package data directory>/models` first, then the fixed per-user folder (see
+[Where the models live](#where-the-models-live)); custom paths are strict. A
+purge deletes `<package data directory>`; only paths outside it survive (such as
+the fixed per-user folder or an absolute `models_dir` outside it). A relative
+custom path is purged if it resolves inside it.
 
 For this local test on the development machine, `models_dir` can be
 `/mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/models`: that workspace
@@ -360,13 +394,14 @@ directory already holds `whisper-small`, `whisper-base` and `kws`, and it is the
 directory the startup measurement in [Operational notes](#operational-notes) used
 (whisper-small). No download is needed. That path belongs to this machine's
 workspace and is **not** a distributable default; every other setup points
-`models_dir` at its own absolute models directory.
+`models_dir` at its own models directory (or uses the standard fallback above).
 
 The repository's own cache, `<repo>/.build-cache/wake`, holds **no models**: a
 fresh checkout has only the uv cache and the managed Python there, so the tests
 that need models are skipped (see [Test suite status and skipped
 tests](#test-suite-status-and-skipped-tests)). The host never downloads models
-either, so `models_dir` must point at a directory that already has them.
+either, so `models_dir` (or the default host fallback) must resolve to a
+directory that already has them.
 
 To fetch the pinned models manually, with network access:
 
@@ -386,7 +421,7 @@ source env.sh
 uv run python src/wake_worker/package/build_dev_package.py
 ```
 
-It writes `<repo>/.build-cache/wake/package/utsuwa.wake/{manifest.json,run.sh}`
+It writes `<repo>/.build-cache/wake/package/modora.wake/{manifest.json,run.sh}`
 (or under `$WAKE_CACHE_ROOT/package`) and prints the package directory and its
 platform digest row, then `manifest:` (the exact file to import in step 4),
 `entry:`, `digest:` and a closing `note:` reminding you to re-import after a
@@ -399,7 +434,7 @@ rebuild.
 2. Settings, Mods: choose **Import package**. The field is **Package path** and
    takes the local path of the JSON file `manifest.json` -- a file path, not a
    directory or an archive; its parent directory is the package root.
-3. **Inspect package** shows the id `utsuwa.wake`, the version, the capabilities
+3. **Inspect package** shows the id `modora.wake`, the version, the capabilities
    and the digest, and re-verifies the digest of `run.sh`. **Approve and
    install** installs it.
 
@@ -427,7 +462,7 @@ yet** (owner check P-A12).
 
 The host copies **only** `mod.json` (the manifest) and the entry `run.sh` into
 its private package store,
-`<app data>/mods/v1/packages/utsuwa.wake/<version>/` (directories `0700`, entry
+`<app data>/mods/v1/packages/modora.wake/<version>/` (directories `0700`, entry
 `0700`). The interpreter, this repository's `src/` and the `.venv` stay where
 they are, and the digest covers only `run.sh`. This repository and its `.venv`
 must therefore stay at their current paths while the mod is installed; the
@@ -437,12 +472,13 @@ the digest -- import the new `manifest.json` again; the UI offers it as an
 update.
 
 The worker's working directory is the host's private data directory,
-`<app data>/mods/v1/data/utsuwa.wake/`, where the host writes
+`<app data>/mods/v1/data/modora.wake/`, where the host writes
 `launch-settings.json` before every start. There is no hot reload: after
 changing a setting, Stop and Start. `<app data>` is the Utsuwa application data
 directory of the build you run (for the `core/develop` build the identifier is
 `com.utsuwa.app`; confirm it on your machine). Uninstall keeps the data
-directory; Purge deletes it, including `models/` if you used the default.
+directory; Purge deletes it, including `models/` and relative custom paths inside
+it. Only paths outside `data/<id>` survive.
 
 ### Operational notes
 
@@ -488,12 +524,12 @@ source env.sh
 uv run python src/wake_worker/package/build_dev_package.py
 ```
 
-It writes `<repo>/.build-cache/wake/package/utsuwa.wake/` and refuses any output
+It writes `<repo>/.build-cache/wake/package/modora.wake/` and refuses any output
 root outside a `.build-cache` directory. The package holds exactly two files:
 
 | file | content |
 | --- | --- |
-| `manifest.json` | the frozen manifest v2 (`schemaVersion` 2, `kind: "process"`, id `utsuwa.wake`, `hostApi` 1.0.0, `entry` `run.sh`, one `linux` `platforms` row for this machine's arch with the SHA-256 of the entry file as `digest`, the three capabilities, and the seven settings shapes of the table above; `engine` offers only `whisper`/`kws`) |
+| `manifest.json` | the frozen manifest v2 (`schemaVersion` 2, `kind: "process"`, id `modora.wake`, `hostApi` 1.0.0, `entry` `run.sh`, one `linux` `platforms` row for this machine's arch with the SHA-256 of the entry file as `digest`, the three capabilities, and the seven settings shapes of the table above; `engine` offers only `whisper`/`kws`) |
 | `run.sh` | the entry: `#!/bin/sh` then `PYTHONPATH='<abs src>' exec '<abs python>' -P -m wake_worker` |
 
 `manifest.template.json` is the source manifest with an all-zero placeholder
@@ -504,26 +540,28 @@ symlink (the host rejects one, spec A.3).
 The host launches the entry with `env={}` and cwd = the package data directory
 (`data/<id>/`). Before every launch it writes `launch-settings.json` into that
 cwd; the file is not part of the package. Its `models_dir` setting defaults to
-`"models"`, i.e. `data/<id>/models`, and an absolute path is allowed. The host
+`"models"`: `data/<id>/models` first, then the fixed per-user folder (see
+[Where the models live](#where-the-models-live)); a custom path is strict. The host
 **never downloads models**: fetching into the default directory, an absolute
 `models_dir`, or the project cache is the manual step below
 (`python -m wake_worker.fetch_models ...`). A host purge deletes `data/<id>`,
-including models placed in its `models` default, so models that must survive a
-purge should normally live outside the data directory via an absolute
-`models_dir` -- a developer decision, not a host guarantee.
+including its `models` default and any custom relative `models_dir` resolved
+inside it; only paths outside `data/<id>` (such as the fixed per-user folder or
+an absolute `models_dir` outside it) survive -- a developer decision, not a host
+guarantee.
 
 The build is **atomic and never follows a link**. Both files are written as
 fresh regular files in a staging directory under the output root (inside
 `.build-cache/wake/package/`), re-read and re-hashed there, and only then is the
 finished directory renamed into place: an existing package is renamed aside
-first, the staging directory becomes `utsuwa.wake/`, and only then is the old
+first, the staging directory becomes `modora.wake/`, and only then is the old
 directory deleted. An interruption at any point therefore leaves the previous
 complete package or no package at all -- never a directory whose manifest digest
 does not match its entry, and after a successful build the package holds exactly
 the two files. A previous package is rebuilt only when it is exactly those two
 regular files: any other entry (a developer's notes, a subdirectory, a symlink --
 including one at `run.sh` or `manifest.json`) is refused with a clear error and
-exit `1`, and the existing directory is left untouched; a symlinked `utsuwa.wake`
+exit `1`, and the existing directory is left untouched; a symlinked `modora.wake`
 directory is refused the same way.
 
 The entry runs Python with `-P` (safe path, python >= 3.11), so the package data
@@ -537,6 +575,80 @@ argv `[entry]` only. Shipping a Python runtime with the mod (a bundled
 interpreter, a zipapp or a compiled bundle) is still the open owner decision
 **D-W3**. The test suite builds the package into a temporary root and drives
 `run.sh` with an empty environment through the real frame codec.
+
+## Release package (Linux x86_64)
+
+Guía en español: [RELEASE.md](docs/RELEASE.md).
+
+`src/wake_worker/package/build_release.py` builds the reproducible package in an
+isolated CPU-only venv from `uv.lock` (no GPU extra) and pinned
+`release-build-requirements.txt` (PyInstaller 6.22.3 and hooks), with fixed
+`SOURCE_DATE_EPOCH`/`PYTHONHASHSEED`:
+`source env.sh && uv run python src/wake_worker/package/build_release.py`.
+
+It writes only `.build-cache/wake/release/modora.wake/`: `mod.json` (shared
+`manifest.template.json` except `entry: "wake-worker"` and one linux/x86_64
+`platforms` row with the binary SHA-256) and one regular `wake-worker` (no
+symlinks). It rejects non-Linux hosts, over 256 MiB, models, CUDA/NVIDIA and
+bundled host system libraries/PortAudio, checking archive entry names and
+supplied provenance source paths (not a cryptographic binding; real builds use
+provenance from the same private build directory). Real builds check ELF GLIBC
+needs <= 2.28 via readelf and retain selected libpython; runtime: Linux x86_64/glibc 2.28, libstdc++/PortAudio, GUI-only host import, no headless route.
+
+### Fetching models with the release binary (without Python or uv)
+
+Models are never bundled. The compiled `wake-worker` downloads and verifies them
+itself (network only on this explicit manual command):
+
+```sh
+./wake-worker fetch-models whisper-small                 # also whisper-base, kws
+./wake-worker fetch-models whisper-small kws --models-dir /abs/path/to/models
+```
+
+`--models-dir <PATH>` is optional and is the models base folder with the same
+meaning as the mod's `models_dir` setting (absolute, or relative to the current
+directory); files land in `<PATH>/<model>/...`. By default the binary uses a
+fixed user folder outside the release,
+`$XDG_DATA_HOME/modora-wake-word/models` (absolute non-empty `XDG_DATA_HOME`) or
+`~/.local/share/modora-wake-word/models` (absolute non-empty `HOME`), kept
+across versions; precedence is `--models-dir` > `WAKE_MODELS_DIR` > that fixed
+folder, and `WAKE_CACHE_ROOT`/`HF_HOME` do not redirect the compiled binary.
+The standard POSIX `~/.local/share/modora-wake-word/models` is found automatically by
+the default `models_dir`; a custom `--models-dir` or a base from a custom
+`XDG_DATA_HOME` not visible under the host's empty environment needs that printed
+base as `models_dir` (see [Where the models live](#where-the-models-live)). If
+none of them is valid (for example an empty environment), it fails cleanly on
+stderr asking for `--models-dir`, exit `2`, with empty stdout and nothing written
+or downloaded. The subcommand prints the final absolute base once on stdout as
+`Models base (models_dir): <path>`. Source
+`python -m wake_worker.fetch_models` keeps the repository `.build-cache/wake/models`.
+`./wake-worker --help` and `./wake-worker fetch-models --help` show usage; info
+is stdout, errors stderr, exit `0` success, `2` usage error, `1` download or
+verification failure. Verified models are untouched and mismatching local files
+are never overwritten. With no arguments the binary remains the host seam worker;
+an unknown subcommand/argument fails cleanly on stderr with stdout empty.
+
+### Updating an existing installation
+
+Models live outside the release in a fixed user folder: the standard POSIX
+`~/.local/share/modora-wake-word/models`, or `$XDG_DATA_HOME/modora-wake-word/models`
+when `XDG_DATA_HOME` is absolute and non-empty, so `--models-dir` is optional for
+fetching and updating the package does not remove them. To update, use the host
+to inspect, approve and update the new package (`mod.json` + `wake-worker`). The
+default `models_dir` finds only the standard POSIX folder automatically, with no
+Settings edit; a nonstandard base (for example a custom `XDG_DATA_HOME` visible
+only in your terminal, or a custom `--models-dir`) needs `models_dir` set to the
+printed base. Models in the standard folder stay in place and need not be
+downloaded again. Re-running `fetch-models <models>` leaves already verified
+models untouched and downloads only new or missing files; a mismatching local
+file is never overwritten (remove it manually and retry). Reapplying fetch only
+needs `models_dir` set for a nonstandard base. If you downloaded models beside
+the executable with an older version
+(`<dir of wake-worker>/.build-cache/wake/models`), move them to the standard
+folder or re-run `fetch-models <models>` there; any nonstandard base needs its
+printed path in `models_dir`. A custom `--models-dir <abs-path>` still works if
+you prefer another folder; use the same path in Modora (a custom `models_dir`
+never falls back).
 
 ## Wake engines
 
@@ -557,7 +669,8 @@ loads exactly one model and shares it between its detector and its transcriber.
 
 The checkpoint is pinned by repository and full revision in
 `src/wake_worker/models.py`; every listed file also has its size and sha256. The
-fetch is explicit and is the only network path in the worker:
+fetch is explicit and is the only network path in the worker (release binary:
+`./wake-worker fetch-models kws`, optional `--models-dir <dir>`, without Python or uv):
 
 ```sh
 source env.sh
@@ -571,8 +684,8 @@ same project cache: an older standalone launch keeps finding what it already
 verified, and a `<cwd>/models` directory never silently captures the download.
 The CLI is always a standalone launch: a `launch-settings.json` in its cwd does
 not change the destination. The worker does not rely on the CLI's choice: in
-host mode it reads its own `models_dir` setting (default `models`, absolute or
-relative to its cwd) and ignores the developer environment. A model that already
+host mode it uses its own `models_dir` setting (default `models`/`""` follows
+[Where the models live](#where-the-models-live); any custom path is strict) and ignores the developer environment. A model that already
 verifies is left untouched; no existing file is ever
 overwritten; every download is checked against the pin and the command reports
 what it did on stderr. Runtime code never touches the network.
@@ -590,7 +703,8 @@ exact wording observed in the repository and in the legacy lab.
 ### Whisper model fetch
 
 Two pinned CTranslate2 builds of OpenAI Whisper are in the same registry
-(`models.WHISPER_BASE`, `models.WHISPER_SMALL`) and the same CLI:
+(`models.WHISPER_BASE`, `models.WHISPER_SMALL`) and the same CLI (release binary:
+`./wake-worker fetch-models whisper-base whisper-small`, optional `--models-dir <dir>`):
 
 ```sh
 source env.sh
@@ -626,9 +740,13 @@ or `-inf` logprob gives 0.0). Empty or near-silent audio (RMS ≤ 0.001, about
 already-loaded model, so `WAKE_ENGINE=whisper` holds exactly one model in memory;
 the capture path in every real engine passes the same phrase prompt.
 
-Device handling matches the legacy lab's strictness: `auto` tries CUDA
-`float16` and only then CPU `int8` (recording `actual_device`,
-`actual_compute_type` and the CUDA error on `WhisperEngine`); an explicit `cuda`
+Device handling matches the legacy lab's strictness: `auto` verifies that the
+CUDA runtime is usable (`wake_worker.cuda_libs.check_cuda_runtime()` opens
+`libcublas.so.12` and `libcublasLt.so.12` after the preload) before choosing CUDA
+`float16`; if preload, the runtime probe, model load or a recognized CUDA error
+in the first inference fails, it loads CPU `int8` once and retries the lazy
+segment transcription, discarding any partial output (recording `actual_device`,
+`actual_compute_type` and the CUDA error on `WhisperEngine`). An explicit `cuda`
 raises `WhisperStartupError` instead of silently falling back, and the worker
 exits 4.
 
@@ -641,7 +759,9 @@ CUDA, driver or `PATH`/`LD_LIBRARY_PATH` change is involved.
 CTranslate2 4.9.2 `dlopen`s `libcublas.so.12` by soname from a directory the
 loader does not search, so `wake_worker.cuda_libs.preload_cuda_libraries()` maps
 every `nvidia/*/lib/*.so*` file with `ctypes.CDLL(..., RTLD_GLOBAL)` before the
-first CUDA call. Without it the first inference fails with
+first CUDA call, and `check_cuda_runtime()` opens both cuBLAS sonames by name to
+verify the runtime before a CUDA model is chosen. Without it the first inference
+fails with
 `RuntimeError: Library libcublas.so.12 is not found or cannot be loaded`.
 CTranslate2 4.9.2 references no cuDNN symbol, so cuDNN is not installed.
 
@@ -649,7 +769,8 @@ Observed with an RTX 5070 Ti (driver 620.85.02): `WAKE_DEVICE=cuda` loads
 `cuda/float16`, the wheel contains the sm_120 kernels, and the first inference of
 a 2.5 s utterance took ~419 ms (driver warm-up) while the next took ~15 ms.
 `WAKE_DEVICE=auto` remains the default; on a machine without the NVIDIA wheel the
-CUDA attempt fails, is logged, and CPU `int8` is used.
+runtime probe fails, is logged, and CPU `int8` is used without waiting for an
+inference error.
 
 Smoke measurements on the Piper fixture (`tests/speech.py`, ~2.5 s, one
 utterance): base CPU `int8` 259 ms / score 0.788; small CPU `int8` 672 ms /
@@ -831,18 +952,20 @@ reason when `piper`, the voice or `ffmpeg` is missing.
   VAD segmenter, phrase matcher (see above).
 - `src/wake_worker/models.py` — the pinned model registry (`ModelSpec`,
   `model_dir`, fail-closed `verify`, `ensure`) and the mode-based models root.
-- `src/wake_worker/fetch_models.py` — the explicit `python -m
-  wake_worker.fetch_models kws` downloader; the only network path.
+- `src/wake_worker/fetch_models.py` — the explicit model downloader: the legacy
+  `python -m wake_worker.fetch_models kws` one-model CLI and the release binary's
+  `wake-worker fetch-models <model...> [--models-dir PATH]` subcommand; the only
+  network path.
 - `src/wake_worker/worker.py` — the seam state machine: handshake, leases, pause/
   resume, listen, capture, ping, quit, and the exit codes above.
 - `src/wake_worker/settings.py` — the host's `launch-settings.json`: strict
   validation, the environment fallback, the safe-default fallback and its one
   stderr line, and the reported source that selects the models-root mode.
-- `src/wake_worker/package/` — the developer-only manifest v2
-  (`manifest.template.json`) and its builder `build_dev_package.py`.
-- `src/wake_worker/__main__.py` — the process entry point: claims stdout, configures
-  stderr logging, loads `launch-settings.json` (or the environment), exports the
-  documented `EXIT_CODES`, and exits with `Worker.run()`'s code.
+- `src/wake_worker/package/` — shared manifest v2 (`manifest.template.json`), developer
+  builder `build_dev_package.py`, release `build_release.py` + `wake_worker.spec` + pins.
+- `src/wake_worker/__main__.py` — the process entry point: dispatches explicit
+  manual `fetch-models` before the seam; with no arguments claims stdout, loads
+  `launch-settings.json` (or environment), exports `EXIT_CODES`, and runs the worker.
 - `tests/` — behavior tests, written test-first; `tests/synth.py` generates the
   synthetic audio (silence, tone, noise, speech-like burst), `tests/speech.py`
   generates the Piper speech fixture for the real VAD/Whisper tests,
@@ -852,8 +975,8 @@ reason when `piper`, the voice or `ffmpeg` is missing.
   conformance suite, and `tests/test_main_e2e.py`
   drives a real `python -m wake_worker` over pipes (KWS wake plus Whisper capture,
   and the exit-4 launch failures). `tests/test_models.py` and
-  `tests/test_fetch_models.py` use fake files and an injected fetcher (no
-  network); `tests/test_engines.py` replaces the heavy constructors;
+  `tests/test_fetch_models.py` and `tests/test_fetch_models_cli.py` use fake
+  files and an injected fetcher (no network); `tests/test_engines.py` replaces the heavy constructors;
   `tests/test_kws.py` and `tests/test_whisper.py` run the real models and skip
   with an explicit reason when one is absent.
 - `ATTRIBUTION.md` — legacy-code origin and third-party licenses.

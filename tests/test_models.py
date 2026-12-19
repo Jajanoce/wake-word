@@ -11,7 +11,9 @@ from __future__ import annotations
 import hashlib
 import inspect
 import os
+import pwd
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Final
 
 import pytest
@@ -348,6 +350,122 @@ def test_resolve_root_ignores_the_environment_in_host_mode(tmp_path):
     assert models.resolve_root(absolute, environ=environ, cwd="/data", mode="host") == (
         absolute
     )
+
+
+# --- host default fallback to the fixed per-user models folder ------------
+
+
+def _fake_pwd(monkeypatch, home: str | Path) -> list[int]:
+    calls: list[int] = []
+    monkeypatch.setattr(
+        pwd, "getpwuid", lambda uid: calls.append(uid) or SimpleNamespace(pw_dir=str(home))
+    )
+    return calls
+
+
+def test_the_user_models_root_is_shared_and_pwd_is_opt_in(tmp_path, monkeypatch):
+    xdg, home, pw = tmp_path / "xdg", tmp_path / "home", tmp_path / "pw"
+    calls = _fake_pwd(monkeypatch, pw)
+    xdg_root = xdg / "modora-wake-word" / "models"
+    home_root = home / ".local" / "share" / "modora-wake-word" / "models"
+    pw_root = pw / ".local" / "share" / "modora-wake-word" / "models"
+    env_both = {"XDG_DATA_HOME": str(xdg), "HOME": str(home)}
+    assert models.user_models_root(env_both) == xdg_root
+    assert models.user_models_root({**env_both, "XDG_DATA_HOME": "relative"}) == home_root
+    assert models.user_models_root({}) is None and calls == []
+    assert models.user_models_root({}, allow_pwd_fallback=True) == pw_root
+    assert calls == [os.getuid()]
+    assert models.user_models_root({"HOME": "relative"}, allow_pwd_fallback=True) == pw_root
+    assert models.user_models_root(
+        {"XDG_DATA_HOME": "", "HOME": str(home)}, allow_pwd_fallback=True
+    ) == home_root
+
+
+@pytest.mark.parametrize("models_dir", ["models", ""])
+def test_host_default_verifies_cwd_then_xdg_then_pwd(
+    tmp_path, monkeypatch, models_dir
+):
+    spec, data = make_spec()
+    cwd, xdg, home = tmp_path / "data", tmp_path / "xdg", tmp_path / "home"
+    cwd_models = write_model(cwd / "models", data)
+    xdg_models = write_model(xdg / "modora-wake-word" / "models", data)
+    home_models = home / ".local" / "share" / "modora-wake-word" / "models"
+    write_model(home_models, data)
+    calls = _fake_pwd(monkeypatch, home)
+    xdg_env = {"XDG_DATA_HOME": str(xdg)}
+    launch = lambda env: models.ensure_for_launch(
+        spec, models_dir, mode="host", environ=env, cwd=cwd
+    )
+    assert launch(xdg_env) == cwd_models
+    assert calls == []
+    (cwd_models / "encoder.onnx").unlink()
+    assert launch(xdg_env) == xdg_models
+    assert calls == []
+    (xdg_models / "encoder.onnx").unlink()
+    assert launch({}) == home_models / "fake"
+    assert calls == [os.getuid()]
+
+
+def test_an_explicit_custom_models_dir_is_strict_and_never_falls_back(
+    tmp_path, monkeypatch
+):
+    spec, data = make_spec()
+    cwd, xdg, home = tmp_path / "data", tmp_path / "xdg", tmp_path / "home"
+    write_model(xdg / "modora-wake-word" / "models", data)
+    write_model(home / ".local" / "share" / "modora-wake-word" / "models", data)
+    calls = _fake_pwd(monkeypatch, home)
+
+    def launch(models_dir, env, mode="host"):
+        return models.ensure_for_launch(
+            spec, models_dir, mode=mode, environ=env, cwd=cwd
+        )
+
+    assert launch("models", {}) == home / ".local" / "share" / "modora-wake-word" / "models" / "fake"
+    calls.clear()
+    cases = [
+        (str(tmp_path / "custom"), tmp_path / "custom", {}),
+        ("shared/models", cwd / "shared" / "models", {"XDG_DATA_HOME": str(xdg)}),
+        ("./models", cwd / "models", {"XDG_DATA_HOME": str(xdg)}),
+    ]
+    for custom, expected_root, env in cases:
+        with pytest.raises(models.ModelNotAvailable) as raised:
+            launch(custom, env)
+        assert str(expected_root / "fake") in str(raised.value)
+        assert "user fallback" not in str(raised.value)
+    with pytest.raises(models.ModelNotAvailable) as raised:
+        launch("", {"HOME": str(home)}, mode="standalone")
+    assert str(models.PROJECT_CACHE / "models" / "fake") in str(raised.value)
+    assert "user fallback" not in str(raised.value)
+    assert calls == [], "explicit and standalone paths must never read passwd"
+
+
+@pytest.mark.parametrize("failure", ["keyerror", "relative-home", "both-bad"])
+@pytest.mark.parametrize("models_dir", ["models", ""])
+def test_host_default_diagnostics_fail_closed(tmp_path, monkeypatch, failure, models_dir):
+    spec, data = make_spec()
+    cwd, home = tmp_path / "data", tmp_path / "home"
+    fallback = home / ".local" / "share" / "modora-wake-word" / "models"
+    if failure == "keyerror":
+        def broken(uid: int):
+            raise KeyError(uid)
+        monkeypatch.setattr(pwd, "getpwuid", broken)
+    elif failure == "relative-home":
+        monkeypatch.setattr(
+            pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir="relative/home")
+        )
+    else:
+        (write_model(fallback, data) / "tokens.txt").write_bytes(b"wrong")
+        _fake_pwd(monkeypatch, home)
+    with pytest.raises(models.ModelNotAvailable) as raised:
+        models.ensure_for_launch(
+            spec, models_dir, mode="host", environ={}, cwd=cwd
+        )
+    message = str(raised.value)
+    assert str(cwd / "models" / "fake") in message
+    if failure == "both-bad":
+        assert str(fallback / "fake") in message and "size" in message
+    else:
+        assert "missing" in message
 
 
 def test_resolve_root_keeps_the_variable_and_hf_home_in_standalone_mode(tmp_path):

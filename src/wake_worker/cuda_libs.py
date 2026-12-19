@@ -11,7 +11,10 @@ This module loads every `nvidia/*/lib/*.so*` file with
 is mapped, a later `dlopen("libcublas.so.12")` returns the already-loaded object,
 so ctranslate2 finds it without any environment change. Failed loads are retried
 after the rest of the set: `libcublas.so.12` needs `libcublasLt.so.12`, which may
-not be mapped yet on the first attempt.
+not be mapped yet on the first attempt. `check_cuda_runtime` then opens both
+cuBLAS sonames (`libcublas.so.12` and `libcublasLt.so.12`) to verify the runtime
+is actually usable before a CUDA model is chosen; neither function is called on
+the explicit CPU path.
 
 Nothing global is touched: no `PATH`, no `LD_LIBRARY_PATH`, no LD config file, no
 system directory. The wheel is the only CUDA runtime involved; the driver stays
@@ -27,6 +30,9 @@ from typing import Callable, Final
 
 Loader = Callable[[str], object]
 """`path -> handle`; the tests inject a fake, the default is `ctypes.CDLL`."""
+
+CUDA_RUNTIME_SONAMES: Final = ("libcublas.so.12", "libcublasLt.so.12")
+"""The cuBLAS sonames ctranslate2 resolves at inference time."""
 
 _HANDLES: Final[list[object]] = []
 """Keep every mapped library alive for the life of the process."""
@@ -92,3 +98,29 @@ def preload_cuda_libraries(
                 f"cannot preload the NVIDIA runtime libraries in {root}: {details}"
             )
     return loaded
+
+
+def check_cuda_runtime(*, loader: Loader | None = None) -> None:
+    """Verify both cuBLAS runtime sonames can be loaded, after preload.
+
+    `ctypes.CDLL` opens each soname through the dynamic loader, so a missing or
+    broken runtime is detected before a CUDA model is chosen instead of failing
+    later on the first inference. Both names are attempted even when the first
+    fails; every failure is reported in one `CudaLibraryError`.
+    """
+    load = _default_loader if loader is None else loader
+    failures: dict[str, OSError] = {}
+
+    for soname in CUDA_RUNTIME_SONAMES:
+        try:
+            handle = load(soname)
+        except OSError as exc:
+            failures[soname] = exc
+            continue
+        _HANDLES.append(handle)
+
+    if failures:
+        details = "; ".join(
+            f"{soname}: {error}" for soname, error in failures.items()
+        )
+        raise CudaLibraryError(f"the CUDA runtime is not usable: {details}")
