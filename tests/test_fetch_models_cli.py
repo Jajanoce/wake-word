@@ -241,6 +241,19 @@ def test_resolve_cli_root_rejects_missing_frozen_location(tmp_path):
     with pytest.raises(fetch_models.CliUsageError, match="--models-dir"):
         fetch_models.resolve_cli_root(None, environ={}, cwd=tmp_path, frozen=True)
 
+def test_frozen_cli_never_uses_pwd_or_path_home_as_a_fallback(tmp_path, monkeypatch):
+    import pwd
+    calls = []
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: calls.append(uid))
+    monkeypatch.setattr(Path, "home", lambda *a, **k: pytest.fail("Path.home fallback"))
+    assert fetch_models._frozen_user_root({}) is None
+    assert fetch_models._frozen_user_root(
+        {"XDG_DATA_HOME": "relative/xdg", "HOME": "relative/home"}
+    ) is None
+    with pytest.raises(fetch_models.CliUsageError):
+        fetch_models.resolve_cli_root(None, environ={}, cwd=tmp_path, frozen=True)
+    assert calls == []
+
 def test_resolve_cli_root_frozen_precedence_and_fixed_user_folder(tmp_path):
     xdg, home, wake, explicit = (tmp_path / name for name in ("xdg", "home", "wake", "explicit"))
     resolve = fetch_models.resolve_cli_root

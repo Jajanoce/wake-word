@@ -14,12 +14,13 @@ see `wake_worker.settings`), else from these environment variables, never argv:
 | `WAKE_MODELS_DIR` | the standalone models root | the mode default (see below) |
 
 The models root follows the settings source: a **valid `launch-settings.json`**
-means the host mode, so the `models_dir` setting (default `models`, relative to
-the cwd) or `<cwd>/models` is the root, and `WAKE_MODELS_DIR`/`HF_HOME` are
+selects host mode: the default `models_dir` (`models` or `""`) verifies
+`<cwd>/models` first and falls back per model to the fixed per-user folder,
+while explicit custom paths are strict and `WAKE_MODELS_DIR`/`HF_HOME` are
 ignored like every other developer variable (the host launches with an empty
 environment). No file, an invalid file or an environment-only launch keep the
 standalone mode and its precedence `WAKE_MODELS_DIR` > `HF_HOME` sibling >
-project cache (see `wake_worker.models.resolve_root`).
+project cache (see `wake_worker.models.ensure_for_launch`).
 
 The defaults are the D-W2 measurement's recommendation (RESULTS.md §6): in that
 corpus whisper-small is the only configuration with no false positive anywhere
@@ -68,8 +69,8 @@ ENGINES: Final = ("kws", "whisper", "energy")
 WHISPER_MODELS: Final = ("base", "small")
 DEVICES: Final = ("auto", "cpu", "cuda")
 FILE_SOURCE: Final = "file"
-"""A valid `launch-settings.json`: the host launch, whose root is `<cwd>/models`
-by default and which ignores the developer environment."""
+"""A valid `launch-settings.json`: host launch, default primary root
+`<cwd>/models` with fixed per-user fallback; ignores the developer environment."""
 ENVIRONMENT_VARIABLES: Final = (
     "WAKE_ENGINE",
     "WAKE_WHISPER_MODEL",
@@ -110,18 +111,12 @@ class EngineSettings:
     handoff: bool = True
     """T7: reuse the detected wake segment for capture instead of recording."""
     models_dir: str = ""
-    """The pinned models root: "" keeps the mode default, host mode resolves it.
-
-    A valid settings file defaults this key to `models` (relative to the cwd);
-    an absolute path is allowed. `models.resolve_root` resolves it against the
-    data directory, never against an environment requirement. The standalone
-    launch keeps "" so `WAKE_MODELS_DIR` and `HF_HOME` still apply there.
-    """
+    """The pinned models root; host default `models`/`""` tries `<cwd>/models`
+    then the fixed per-user folder; explicit custom paths are strict."""
     source: str = "defaults"
     """Which source produced the values: `file`, `env` or `defaults` (metadata).
 
-    Provenance, not a value the host supplies: `mode` derives the models root
-    policy from it, so a valid settings file selects the host's `<cwd>/models`.
+    Provenance for `mode`: a valid settings file selects the host policy.
     """
 
     @property
@@ -176,10 +171,12 @@ class Engine:
     models_used: tuple[str, ...] = field(default_factory=tuple)
 
 
-def _ensure(spec: models.ModelSpec, root: Path) -> Path:
-    """The verified model directory under `root`, or a launch-time config error."""
+def _ensure(spec: models.ModelSpec, settings: EngineSettings) -> Path:
+    """The verified model directory for this launch, or a launch-time config error."""
     try:
-        return models.ensure(spec, root=root)
+        return models.ensure_for_launch(
+            spec, settings.models_dir, mode=settings.mode
+        )
     except models.ModelNotAvailable as exc:
         raise EngineConfigError(
             f"{exc}; fetch it with "
@@ -196,9 +193,9 @@ def _vad_listener(detector: Detector) -> Callable[[], Listener]:
 
 
 def _whisper_engine(
-    settings: EngineSettings, spec: models.ModelSpec, root: Path
+    settings: EngineSettings, spec: models.ModelSpec
 ) -> tuple[Path, WhisperEngine]:
-    model_dir = _ensure(spec, root)
+    model_dir = _ensure(spec, settings)
     return model_dir, WhisperEngine(
         model_dir,
         device=settings.device,
@@ -224,10 +221,9 @@ def build_engine(settings: EngineSettings) -> Engine:
         return Engine(name="energy", listener_factory=build_placeholder)
 
     whisper_spec = WHISPER_SPECS[settings.whisper_model]
-    root = models.resolve_root(settings.models_dir, mode=settings.mode)
     if settings.engine == "kws":
-        detector = KwsDetector(_ensure(models.KWS, root), phrase=settings.phrase)
-        _, whisper_engine = _whisper_engine(settings, whisper_spec, root)
+        detector = KwsDetector(_ensure(models.KWS, settings), phrase=settings.phrase)
+        _, whisper_engine = _whisper_engine(settings, whisper_spec)
         transcriber = WhisperTranscriber(
             whisper_engine,
             prompt=PROMPT_TEMPLATE.format(phrase=settings.phrase),
@@ -239,7 +235,7 @@ def build_engine(settings: EngineSettings) -> Engine:
             models_used=(models.KWS.name, whisper_spec.name),
         )
 
-    whisper_dir, whisper_engine = _whisper_engine(settings, whisper_spec, root)
+    whisper_dir, whisper_engine = _whisper_engine(settings, whisper_spec)
     detector = WhisperDetector(
         whisper_dir, phrase=settings.phrase, engine=whisper_engine
     )

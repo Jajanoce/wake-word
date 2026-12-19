@@ -15,13 +15,17 @@ ignored; a missing or corrupt pinned file fails closed.
 The models root is an explicit input (ODD T8a/T9): the worker passes
 `launch-settings.json`'s `models_dir` resolved against its cwd. With no setting,
 the **mode** decides: a valid host file puts the worker in host mode, whose
-default root is `<cwd>/models` (whether or not that directory exists yet, so a
-missing model fails closed on a named path) and which **ignores**
+default root is `<cwd>/models` (verified per requested model first; if missing
+or invalid, the host default falls back to the fixed per-user folder
+`$XDG_DATA_HOME/modora-wake-word/models` or
+`~/.local/share/modora-wake-word/models`, from absolute `HOME` or POSIX `pwd`
+when the environment is empty) and which **ignores**
 `WAKE_MODELS_DIR` and `HF_HOME` (the host launches with an empty environment).
+Any other explicit `models_dir` (including `./models`) is strict, with no fallback.
 Every other launch -- no file, an invalid file, the fetch CLI, or an
 environment/standalone launch -- keeps the standalone precedence
 `WAKE_MODELS_DIR` > `HF_HOME`'s sibling > the project cache, even next to an
-empty `<cwd>/models`.
+empty `<cwd>/models`; fetch never reads passwd or `Path.home`.
 Nothing here needs `HOME`, `PATH`, `TMPDIR` or any `XDG_*` variable: every path
 is absolute or relative to the given cwd, which is why the worker starts under
 an empty environment.
@@ -70,14 +74,47 @@ PROJECT_CACHE: Final = project_cache()
 """The project's SSD cache root: the standalone models fallback, the bench corpus."""
 
 HOST_MODE: Final = "host"
-"""A valid host `launch-settings.json` was loaded: the root is the setting or
-`<cwd>/models`, and the developer environment is ignored."""
+"""A valid host `launch-settings.json`: explicit settings are strict; the
+default (`models` or `""`) tries `<cwd>/models` before its fixed user fallback."""
 STANDALONE_MODE: Final = "standalone"
 """No valid settings file: the project cache stays the default standalone root."""
 MODES: Final = (HOST_MODE, STANDALONE_MODE)
 
 DEFAULT_MODELS_DIRNAME: Final = "models"
 """The `models_dir` default in a valid file and the host root's name under cwd."""
+USER_MODELS_APP_DIR: Final = "modora-wake-word"
+"""The fixed per-user app folder shared by host fallback and frozen fetch."""
+
+
+def _home_models(home: str | Path) -> Path:
+    return Path(home) / ".local" / "share" / USER_MODELS_APP_DIR / DEFAULT_MODELS_DIRNAME
+
+
+def user_models_root(
+    environ: Mapping[str, str] | None = None,
+    *,
+    allow_pwd_fallback: bool = False,
+) -> Path | None:
+    """The fixed per-user models folder, or None without an absolute home.
+
+    Absolute `XDG_DATA_HOME` wins over `HOME`; `allow_pwd_fallback` (host only)
+    adds POSIX passwd `pw_dir`; failures or relative paths return None.
+    """
+    source = os.environ if environ is None else environ
+    xdg = source.get("XDG_DATA_HOME")
+    if xdg and Path(xdg).is_absolute():
+        return Path(xdg) / USER_MODELS_APP_DIR / DEFAULT_MODELS_DIRNAME
+    home = source.get("HOME")
+    if home and Path(home).is_absolute():
+        return _home_models(home)
+    if not allow_pwd_fallback:
+        return None
+    try:
+        import pwd
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+    except Exception:
+        return None
+    return _home_models(pw_dir) if pw_dir and Path(pw_dir).is_absolute() else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,14 +255,16 @@ def resolve_root(
     cwd: str | Path | None = None,
     mode: str = STANDALONE_MODE,
 ) -> Path:
-    """The models root: the setting, the mode, then the standalone variables.
+    """The primary models root: the setting, the mode, then the standalone variables.
 
     A relative value resolves against `cwd` (the worker's data directory), never
     against an environment variable. In `host` mode (a valid
     `launch-settings.json` was loaded) the setting wins, an empty one means
     `<cwd>/models`, and `WAKE_MODELS_DIR`/`HF_HOME` are ignored: the host
     launches with an empty environment and its file is the only settings source.
-    In `standalone` mode (no file, an invalid file, or the fetch CLI) the
+    The fixed per-user fallback for the default setting is applied per model by
+    `ensure_for_launch`, after this primary root fails verification. In
+    `standalone` mode (no file, an invalid file, or the fetch CLI) the
     precedence is unchanged: `WAKE_MODELS_DIR`, then the `models` sibling of
     `HF_HOME`, then the project cache the standalone worker always used.
     """
@@ -299,7 +338,8 @@ def ensure(
     Verification always decides usability: a download that leaves a wrong file
     still fails closed. The download writes into `resolve_root(None)` (the CLI's
     root, a standalone mode), so an explicit `root` describes an already-fetched
-    tree.
+    tree. Launch-time host-default fallback belongs to `ensure_for_launch`; one
+    explicit root is always strict.
     """
     problems = verify(spec, root)
     if problems and download:
@@ -313,3 +353,37 @@ def ensure(
             + "; ".join(problems)
         )
     return model_dir(spec, root)
+
+
+def ensure_for_launch(
+    spec: ModelSpec,
+    models_dir: str | Path | None = None,
+    *,
+    mode: str = STANDALONE_MODE,
+    environ: Mapping[str, str] | None = None,
+    cwd: str | Path | None = None,
+) -> Path:
+    """Return verified `spec` dir with host-default fallback.
+
+    Primary is verified first; only host default `models`/`""` lazily resolves
+    the fixed user folder (never standalone/custom). Fails closed naming the
+    primary path, or both when both fail; never downloads or uses the network.
+    """
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {', '.join(MODES)}; got {mode!r}")
+    root = resolve_root(models_dir, environ=environ, cwd=cwd, mode=mode)
+    try:
+        return ensure(spec, root=root)
+    except ModelNotAvailable as primary_failure:
+        is_default = models_dir is None or str(models_dir) in ("", DEFAULT_MODELS_DIRNAME)
+        if mode != HOST_MODE or not is_default:
+            raise
+        fallback_root = user_models_root(environ, allow_pwd_fallback=True)
+        if fallback_root is None:
+            raise
+        try:
+            return ensure(spec, root=fallback_root)
+        except ModelNotAvailable as fallback_failure:
+            raise ModelNotAvailable(
+                f"{primary_failure}; user fallback {fallback_failure}"
+            ) from fallback_failure

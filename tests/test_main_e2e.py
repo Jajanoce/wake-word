@@ -465,15 +465,22 @@ SETTINGS: Final = "launch-settings.json"
 """The host's delivery file name in the cwd; its own settings.json is ignored."""
 
 
-def empty_environment_command() -> list[str]:
+def empty_environment_command(*, pw_dir: Path | None = None) -> list[str]:
     """`python -m wake_worker` with no environment variable at all.
 
     `-I` also ignores every PYTHON* variable and the user site, so this run
     proves the worker needs none of them. The module path is inserted by a `-c`
-    bootstrap instead of PYTHONPATH; argv is never read by the worker.
+    bootstrap instead of PYTHONPATH; argv is never read by the worker. `pw_dir`
+    optionally stubs the child's POSIX passwd lookup.
     """
+    setup = ""
+    if pw_dir is not None:
+        setup = (
+            "import pwd, types\n"
+            f"pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir={str(pw_dir)!r})\n"
+        )
     bootstrap = (
-        "import runpy, sys; "
+        f"{setup}import runpy, sys; "
         f"sys.path.insert(0, {str(SRC_DIR)!r}); "
         "runpy.run_module('wake_worker', run_name='__main__')"
     )
@@ -516,9 +523,11 @@ def finish(process: subprocess.Popen[bytes]) -> bytes:
     return stderr
 
 
-def run_without_environment(data_dir: Path) -> subprocess.CompletedProcess[bytes]:
+def run_without_environment(
+    data_dir: Path, *, pw_dir: Path | None = None
+) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(  # noqa: S603 - fixed interpreter, no shell
-        empty_environment_command(),
+        empty_environment_command(pw_dir=pw_dir),
         input=b"",
         capture_output=True,
         env=EMPTY_ENV,
@@ -672,19 +681,22 @@ def test_a_missing_model_setting_fails_closed_with_an_empty_environment(tmp_path
 def test_a_valid_settings_file_without_models_dir_uses_the_cwd_models_root(
     tmp_path, existing_models
 ):
-    """The mode decides the root: a valid file means `<cwd>/models`, present or not."""
+    """A valid file tries `<cwd>/models` first; passwd is mocked to an isolated temp home."""
     data_dir = tmp_path / "data"
     write_settings(data_dir, {})
     if existing_models:
         (data_dir / "models").mkdir()
         (data_dir / "models" / "stale.bin").write_bytes(b"not a model")
+    pw_home = tmp_path / "pw-home"
 
-    process = run_without_environment(data_dir)
+    process = run_without_environment(data_dir, pw_dir=pw_home)
 
     assert process.returncode == 4, process.stderr.decode(errors="replace")
     assert process.stdout == b"", "a worker that cannot listen must not write stdout"
     assert b"settings:" in process.stderr and b"loaded" in process.stderr
     assert str(data_dir / "models" / "whisper-small").encode() in process.stderr
+    fallback = pw_home / ".local" / "share" / "modora-wake-word" / "models"
+    assert str(fallback / "whisper-small").encode() in process.stderr
     assert b"Traceback" not in process.stderr
 
 

@@ -29,12 +29,14 @@ line says so, and every other value is kept -- the host sends "" for an unset
 string setting.
 
 `models_dir` defaults to `models` in a valid file (relative to the cwd) and `""`
-is accepted as "use that default"; the standalone fallback keeps `WAKE_MODELS_DIR`
-> `HF_HOME` > project cache. `load_settings` reports which source produced the
-values on the returned `EngineSettings.source` (`file`, `env` or `defaults`).
-`EngineSettings.mode` derives the models-root policy from it: a valid file means
-host mode and its `<cwd>/models` default, and host mode ignores the developer
-environment; everything else keeps the standalone project cache.
+is accepted as the same default. In host mode the default verifies
+`<cwd>/models`, then falls back per model to the fixed per-user folder
+(`$XDG_DATA_HOME/modora-wake-word/models` or
+`~/.local/share/modora-wake-word/models`, POSIX passwd when env is empty); an
+explicit custom setting is strict. Standalone keeps `WAKE_MODELS_DIR` >
+`HF_HOME` > project cache. `load_settings` reports the source (`file`, `env`,
+`defaults`) and `EngineSettings.mode` derives the policy: valid file means host
+mode ignoring the developer environment; everything else keeps standalone.
 """
 
 from __future__ import annotations

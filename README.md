@@ -175,7 +175,7 @@ file:
 | `device` | `auto`, `cpu`, `cuda` | `"auto"` | `auto` verifies the CUDA runtime (preload plus both cuBLAS sonames) before choosing CUDA `float16`; a runtime or first-inference CUDA failure falls back to CPU `int8` |
 | `handoff` | JSON boolean | `true` | reuse the detected wake segment for `capture` (T7) |
 | `dev_wav_path` | string | `""` | developer-only WAV source instead of the microphone; `""` uses the lease's `device` |
-| `models_dir` | string | `"models"` | models root; absolute, or relative to the cwd. `"models"` is `<cwd>/models` (`data/<id>/models`) in host mode; `""` is accepted and means the same default |
+| `models_dir` | string | `"models"` | models root; absolute or cwd-relative. Host defaults `"models"` (or `""`) try `<cwd>/models` then the fixed per-user folder (see [Where the models live](#where-the-models-live)); any explicit custom path (including `./models`) is strict, no fallback |
 
 `models_dir` is this worker's addition to the supervisor's list of settings: the
 seam's launch environment carries no `HF_HOME`, so the host has to be able to say
@@ -185,8 +185,8 @@ manual step (`./wake-worker fetch-models ...` in the release binary, or
 binary defaults to the fixed folder `~/.local/share/modora-wake-word/models`
 (or `$XDG_DATA_HOME/modora-wake-word/models`), outside both the release and the
 data directory. A host purge deletes `data/<id>`, including a `<cwd>/models`,
-so models that must survive a purge normally live outside the data directory via
-an absolute `models_dir`.
+but not the fixed per-user folder, which the default `models_dir` finds
+automatically (see [Where the models live](#where-the-models-live)).
 
 Precedence: a **valid file** wins over the `WAKE_*` **environment**, which wins
 over the **safe defaults**. One unknown key at any level, a wrong type, a wrong
@@ -201,11 +201,23 @@ setting.
 
 ### Where the models live
 
-A valid `launch-settings.json` selects **host mode**:
+A valid `launch-settings.json` selects **host mode**. With default `models_dir`
+(`"models"` or `""`), each model (`kws` and Whisper independently) verifies
+`<cwd>/models` (`data/<id>/models`) first; only if missing or invalid there does
+it fall back to the fixed per-user folder: absolute non-empty `XDG_DATA_HOME`
+(`$XDG_DATA_HOME/modora-wake-word/models`), else absolute non-empty `HOME`
+(`$HOME/.local/share/modora-wake-word/models`), else POSIX `pwd` home
+(`pwd.getpwuid(os.getuid()).pw_dir`) for `~/.local/share/modora-wake-word/models`.
+A failed or relative lookup fails closed naming `<cwd>/models`. Any other
+`models_dir` (including `./models`) is strict: only that path, no fallback;
+invalid in both default locations fails closed (exit 4) without network.
 
-1. the `models_dir` setting (absolute, or relative to the cwd), with default
-   `"models"` and `""` accepted as that same default -> `<cwd>/models`
-   (`data/<id>/models`), whether or not that directory exists yet.
+Mod Host uses `env_clear()`, so a `XDG_DATA_HOME` set only in your terminal
+during `fetch-models` is invisible to the worker: automatic discovery means the
+standard `~/.local/share/modora-wake-word/models` (from `HOME` or POSIX home).
+If fetch used a custom `XDG_DATA_HOME`/override, set `models_dir` to the printed
+base unless it is that standard path; an `XDG_DATA_HOME` in the launch
+environment is honored.
 
 Host mode **ignores** `WAKE_MODELS_DIR` and `HF_HOME`: the host launches the
 worker with an empty environment, so its file is the only settings source. A
@@ -227,13 +239,13 @@ is absolute and non-empty. `WAKE_CACHE_ROOT` and `HF_HOME` never redirect the
 frozen CLI, and with no usable location it fails as a usage error (exit 2,
 stderr asks for `--models-dir`, stdout empty) before writing or downloading
 anything. The subcommand prints the final absolute base once on stdout as
-`Models base (models_dir): <path>`; point the mod's `models_dir` there. Source
+`Models base (models_dir): <path>`; use that printed base as `models_dir` for a
+custom folder or an override the host will not see (see [Where the models live](#where-the-models-live)). Source
 `python -m wake_worker.fetch_models` and no-argument worker runs keep the
 repository cache and seam settings.
 The mode decides, never directory existence: an existing empty `<cwd>/models`
-is ignored without a settings file, a valid file fails closed on `<cwd>/models`
-when the model is missing there, and an invalid file logs one `settings:` line
-and falls back to the standalone behavior.
+is ignored without a settings file, a valid file follows the host rule, and an
+invalid file logs one `settings:` line and falls back to the standalone behavior.
 
 ### Developer environment (fallback)
 
@@ -258,8 +270,9 @@ The host launches the process with an **empty** environment (`env_clear()`: no
 directory (spec Addendum A.3). Nothing the worker needs comes from a variable:
 the settings file is relative to the cwd, every configured path is absolute or
 cwd-relative, and the models root comes from `launch-settings.json` (host mode:
-its `models_dir`, default `models` = `data/<id>/models`) or, without that file,
-from the standalone project cache. `XDG_RUNTIME_DIR` is derived and validated
+its `models_dir`, default `models` applying the fallback above; the POSIX home
+needs no variable) or, without that file, from the standalone project cache.
+`XDG_RUNTIME_DIR` is derived and validated
 in-process when it is absent (see [Microphone backend](#microphone-backend)), so
 it is never required from the environment.
 `HOME`, `PATH`,
@@ -366,9 +379,10 @@ directory, one subdirectory per model:
 <models_dir>/kws/                 # optional, only for engine kws
 ```
 
-The `models_dir` setting defaults to `models`, which the host resolves to
-`<package data directory>/models`; a purge of the mod deletes it, so prefer an
-absolute `models_dir` outside that data directory.
+The `models_dir` setting defaults to `models`: host mode checks
+`<package data directory>/models` first, then the fixed per-user folder (see
+[Where the models live](#where-the-models-live)); custom paths are strict. A
+purge deletes `<package data directory>/models`, not the fixed user folder.
 
 For this local test on the development machine, `models_dir` can be
 `/mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/models`: that workspace
@@ -520,13 +534,13 @@ symlink (the host rejects one, spec A.3).
 The host launches the entry with `env={}` and cwd = the package data directory
 (`data/<id>/`). Before every launch it writes `launch-settings.json` into that
 cwd; the file is not part of the package. Its `models_dir` setting defaults to
-`"models"`, i.e. `data/<id>/models`, and an absolute path is allowed. The host
+`"models"`: `data/<id>/models` first, then the fixed per-user folder (see
+[Where the models live](#where-the-models-live)); a custom path is strict. The host
 **never downloads models**: fetching into the default directory, an absolute
 `models_dir`, or the project cache is the manual step below
-(`python -m wake_worker.fetch_models ...`). A host purge deletes `data/<id>`,
-including models placed in its `models` default, so models that must survive a
-purge should normally live outside the data directory via an absolute
-`models_dir` -- a developer decision, not a host guarantee.
+(`python -m wake_worker.fetch_models ...`). A host purge deletes `data/<id>`
+including its `models` default, but not the fixed user folder or a custom path
+-- a developer decision, not a host guarantee.
 
 The build is **atomic and never follows a link**. Both files are written as
 fresh regular files in a staging directory under the output root (inside
@@ -585,12 +599,16 @@ itself (network only on this explicit manual command):
 
 `--models-dir <PATH>` is optional and is the models base folder with the same
 meaning as the mod's `models_dir` setting (absolute, or relative to the current
-directory); files land in `<PATH>/<model>/...`, then point `models_dir` in Modora
-there. By default the binary uses a fixed user folder outside the release,
+directory); files land in `<PATH>/<model>/...`. By default the binary uses a
+fixed user folder outside the release,
 `$XDG_DATA_HOME/modora-wake-word/models` (absolute non-empty `XDG_DATA_HOME`) or
 `~/.local/share/modora-wake-word/models` (absolute non-empty `HOME`), kept
 across versions; precedence is `--models-dir` > `WAKE_MODELS_DIR` > that fixed
-folder, and `WAKE_CACHE_ROOT`/`HF_HOME` do not redirect the compiled binary. If
+folder, and `WAKE_CACHE_ROOT`/`HF_HOME` do not redirect the compiled binary.
+The standard `~/.local/share/modora-wake-word/models` is found automatically by
+the default `models_dir`; a custom `--models-dir` or a base from a custom
+`XDG_DATA_HOME` not visible under the host's empty environment needs that printed
+base as `models_dir` (see [Where the models live](#where-the-models-live)). If
 none of them is valid (for example an empty environment), it fails cleanly on
 stderr asking for `--models-dir`, exit `2`, with empty stdout and nothing written
 or downloaded. The subcommand prints the final absolute base once on stdout as
@@ -607,17 +625,17 @@ an unknown subcommand/argument fails cleanly on stderr with stdout empty.
 Models live by default in `~/.local/share/modora-wake-word/models` (or
 `$XDG_DATA_HOME/modora-wake-word/models`), outside the release, so `--models-dir`
 is optional. To update, use the host to inspect, approve and update the new
-package (`mod.json` + `wake-worker`), then point `models_dir` in Modora at that
-same fixed folder (the absolute path printed by `fetch-models`). The models in
+package (`mod.json` + `wake-worker`); the default `models_dir` finds the standard
+fixed folder automatically, with no Settings edit. The models in
 that folder stay in place and need not be downloaded again. Re-running
 `fetch-models <models>` leaves already verified models untouched and downloads
 only new or missing files; a mismatching local file is never overwritten (remove
 it manually and retry). If you downloaded models beside the executable with an
 older version (`<dir of wake-worker>/.build-cache/wake/models`), move them to
-the fixed folder or re-run `fetch-models <models>` to download them there, then
-point `models_dir` in Modora to the fixed folder. A custom
+the fixed folder or re-run `fetch-models <models>` to download them there; the
+default `models_dir` finds them. A custom
 `--models-dir <abs-path>` still works if you prefer another fixed folder; use
-the same path in Modora.
+the same path in Modora (a custom `models_dir` never falls back).
 
 ## Wake engines
 
@@ -653,8 +671,8 @@ same project cache: an older standalone launch keeps finding what it already
 verified, and a `<cwd>/models` directory never silently captures the download.
 The CLI is always a standalone launch: a `launch-settings.json` in its cwd does
 not change the destination. The worker does not rely on the CLI's choice: in
-host mode it reads its own `models_dir` setting (default `models`, absolute or
-relative to its cwd) and ignores the developer environment. A model that already
+host mode it uses its own `models_dir` setting (default `models`/`""` follows
+[Where the models live](#where-the-models-live); any custom path is strict) and ignores the developer environment. A model that already
 verifies is left untouched; no existing file is ever
 overwritten; every download is checked against the pin and the command reports
 what it did on stderr. Runtime code never touches the network.

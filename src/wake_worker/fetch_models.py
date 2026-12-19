@@ -11,7 +11,9 @@ Usage: `python -m wake_worker.fetch_models kws` (legacy one-model CLI, progress
 on stderr) or `wake-worker fetch-models <model...> [--models-dir PATH]` (release
 binary manual CLI, progress on stdout, errors on stderr; its default models
 base is the fixed user folder `$XDG_DATA_HOME/modora-wake-word/models` or
-`$HOME/.local/share/modora-wake-word/models`, kept across release versions).
+`$HOME/.local/share/modora-wake-word/models`, kept across release versions and
+shared with the worker's host-default fallback; the fetch path never uses
+passwd or `Path.home` as an ambient fallback).
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ Fetcher = Callable[[str, str, str, Path], Path]
 EXIT_CLI_OK = 0
 EXIT_CLI_ERROR = 1
 EXIT_CLI_USAGE = 2
-USER_MODELS_APP_DIR = "modora-wake-word"
+USER_MODELS_APP_DIR = models.USER_MODELS_APP_DIR
 
 
 class DownloadError(RuntimeError):
@@ -123,22 +125,12 @@ def _is_frozen(frozen: bool | None) -> bool:
 def _frozen_user_root(environ: Mapping[str, str]) -> Path | None:
     """The fixed user data folder for the release binary, or None if absent.
 
-    Only an absolute non-empty `XDG_DATA_HOME` or `HOME` counts: relative
-    values are ignored as XDG specifies, with no cwd or `Path.home()` fallback.
+    Shared with the host-default fallback through `models.user_models_root`,
+    with the passwd fallback disabled: only an absolute non-empty
+    `XDG_DATA_HOME` or `HOME` counts; relative values are ignored as XDG
+    specifies, with no cwd, `Path.home()` or passwd fallback.
     """
-    xdg = environ.get("XDG_DATA_HOME")
-    if xdg and Path(xdg).is_absolute():
-        return Path(xdg) / USER_MODELS_APP_DIR / models.DEFAULT_MODELS_DIRNAME
-    home = environ.get("HOME")
-    if home and Path(home).is_absolute():
-        return (
-            Path(home)
-            / ".local"
-            / "share"
-            / USER_MODELS_APP_DIR
-            / models.DEFAULT_MODELS_DIRNAME
-        )
-    return None
+    return models.user_models_root(environ)
 
 
 def resolve_cli_root(
