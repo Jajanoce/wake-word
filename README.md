@@ -182,11 +182,13 @@ seam's launch environment carries no `HF_HOME`, so the host has to be able to sa
 where the downloaded models live. The host never downloads models: fetching is a
 manual step (`./wake-worker fetch-models ...` in the release binary, or
 `python -m wake_worker.fetch_models ...` from source, below). The release
-binary defaults to the fixed folder `~/.local/share/modora-wake-word/models`
-(or `$XDG_DATA_HOME/modora-wake-word/models`), outside both the release and the
-data directory. A host purge deletes `data/<id>`, including a `<cwd>/models`,
-but not the fixed per-user folder, which the default `models_dir` finds
-automatically (see [Where the models live](#where-the-models-live)).
+binary defaults to a fixed user folder outside the release and data directory:
+`~/.local/share/modora-wake-word/models` (standard POSIX) or
+`$XDG_DATA_HOME/modora-wake-word/models` when `XDG_DATA_HOME` is absolute and
+non-empty. A host purge deletes `data/<id>`, including a `<cwd>/models`, but not
+paths outside it. Only the standard POSIX `~/.local/share/modora-wake-word/models`
+is found automatically by the default `models_dir`; a custom XDG base needs the
+printed base as `models_dir` (see [Where the models live](#where-the-models-live)).
 
 Precedence: a **valid file** wins over the `WAKE_*` **environment**, which wins
 over the **safe defaults**. One unknown key at any level, a wrong type, a wrong
@@ -214,9 +216,9 @@ invalid in both default locations fails closed (exit 4) without network.
 
 Mod Host uses `env_clear()`, so a `XDG_DATA_HOME` set only in your terminal
 during `fetch-models` is invisible to the worker: automatic discovery means the
-standard `~/.local/share/modora-wake-word/models` (from `HOME` or POSIX home).
-If fetch used a custom `XDG_DATA_HOME`/override, set `models_dir` to the printed
-base unless it is that standard path; an `XDG_DATA_HOME` in the launch
+standard POSIX `~/.local/share/modora-wake-word/models` (from `HOME` or the POSIX
+home). If fetch used a custom `XDG_DATA_HOME`/override, set `models_dir` to the
+printed base unless it is that standard path; an `XDG_DATA_HOME` in the launch
 environment is honored.
 
 Host mode **ignores** `WAKE_MODELS_DIR` and `HF_HOME`: the host launches the
@@ -382,7 +384,9 @@ directory, one subdirectory per model:
 The `models_dir` setting defaults to `models`: host mode checks
 `<package data directory>/models` first, then the fixed per-user folder (see
 [Where the models live](#where-the-models-live)); custom paths are strict. A
-purge deletes `<package data directory>/models`, not the fixed user folder.
+purge deletes `<package data directory>`; only paths outside it survive (such as
+the fixed per-user folder or an absolute `models_dir` outside it). A relative
+custom path is purged if it resolves inside it.
 
 For this local test on the development machine, `models_dir` can be
 `/mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/models`: that workspace
@@ -390,13 +394,14 @@ directory already holds `whisper-small`, `whisper-base` and `kws`, and it is the
 directory the startup measurement in [Operational notes](#operational-notes) used
 (whisper-small). No download is needed. That path belongs to this machine's
 workspace and is **not** a distributable default; every other setup points
-`models_dir` at its own absolute models directory.
+`models_dir` at its own models directory (or uses the standard fallback above).
 
 The repository's own cache, `<repo>/.build-cache/wake`, holds **no models**: a
 fresh checkout has only the uv cache and the managed Python there, so the tests
 that need models are skipped (see [Test suite status and skipped
 tests](#test-suite-status-and-skipped-tests)). The host never downloads models
-either, so `models_dir` must point at a directory that already has them.
+either, so `models_dir` (or the default host fallback) must resolve to a
+directory that already has them.
 
 To fetch the pinned models manually, with network access:
 
@@ -472,7 +477,8 @@ The worker's working directory is the host's private data directory,
 changing a setting, Stop and Start. `<app data>` is the Utsuwa application data
 directory of the build you run (for the `core/develop` build the identifier is
 `com.utsuwa.app`; confirm it on your machine). Uninstall keeps the data
-directory; Purge deletes it, including `models/` if you used the default.
+directory; Purge deletes it, including `models/` and relative custom paths inside
+it. Only paths outside `data/<id>` survive.
 
 ### Operational notes
 
@@ -538,9 +544,11 @@ cwd; the file is not part of the package. Its `models_dir` setting defaults to
 [Where the models live](#where-the-models-live)); a custom path is strict. The host
 **never downloads models**: fetching into the default directory, an absolute
 `models_dir`, or the project cache is the manual step below
-(`python -m wake_worker.fetch_models ...`). A host purge deletes `data/<id>`
-including its `models` default, but not the fixed user folder or a custom path
--- a developer decision, not a host guarantee.
+(`python -m wake_worker.fetch_models ...`). A host purge deletes `data/<id>`,
+including its `models` default and any custom relative `models_dir` resolved
+inside it; only paths outside `data/<id>` (such as the fixed per-user folder or
+an absolute `models_dir` outside it) survive -- a developer decision, not a host
+guarantee.
 
 The build is **atomic and never follows a link**. Both files are written as
 fresh regular files in a staging directory under the output root (inside
@@ -605,7 +613,7 @@ fixed user folder outside the release,
 `~/.local/share/modora-wake-word/models` (absolute non-empty `HOME`), kept
 across versions; precedence is `--models-dir` > `WAKE_MODELS_DIR` > that fixed
 folder, and `WAKE_CACHE_ROOT`/`HF_HOME` do not redirect the compiled binary.
-The standard `~/.local/share/modora-wake-word/models` is found automatically by
+The standard POSIX `~/.local/share/modora-wake-word/models` is found automatically by
 the default `models_dir`; a custom `--models-dir` or a base from a custom
 `XDG_DATA_HOME` not visible under the host's empty environment needs that printed
 base as `models_dir` (see [Where the models live](#where-the-models-live)). If
@@ -622,20 +630,25 @@ an unknown subcommand/argument fails cleanly on stderr with stdout empty.
 
 ### Updating an existing installation
 
-Models live by default in `~/.local/share/modora-wake-word/models` (or
-`$XDG_DATA_HOME/modora-wake-word/models`), outside the release, so `--models-dir`
-is optional. To update, use the host to inspect, approve and update the new
-package (`mod.json` + `wake-worker`); the default `models_dir` finds the standard
-fixed folder automatically, with no Settings edit. The models in
-that folder stay in place and need not be downloaded again. Re-running
-`fetch-models <models>` leaves already verified models untouched and downloads
-only new or missing files; a mismatching local file is never overwritten (remove
-it manually and retry). If you downloaded models beside the executable with an
-older version (`<dir of wake-worker>/.build-cache/wake/models`), move them to
-the fixed folder or re-run `fetch-models <models>` to download them there; the
-default `models_dir` finds them. A custom
-`--models-dir <abs-path>` still works if you prefer another fixed folder; use
-the same path in Modora (a custom `models_dir` never falls back).
+Models live outside the release in a fixed user folder: the standard POSIX
+`~/.local/share/modora-wake-word/models`, or `$XDG_DATA_HOME/modora-wake-word/models`
+when `XDG_DATA_HOME` is absolute and non-empty, so `--models-dir` is optional for
+fetching and updating the package does not remove them. To update, use the host
+to inspect, approve and update the new package (`mod.json` + `wake-worker`). The
+default `models_dir` finds only the standard POSIX folder automatically, with no
+Settings edit; a nonstandard base (for example a custom `XDG_DATA_HOME` visible
+only in your terminal, or a custom `--models-dir`) needs `models_dir` set to the
+printed base. Models in the standard folder stay in place and need not be
+downloaded again. Re-running `fetch-models <models>` leaves already verified
+models untouched and downloads only new or missing files; a mismatching local
+file is never overwritten (remove it manually and retry). Reapplying fetch only
+needs `models_dir` set for a nonstandard base. If you downloaded models beside
+the executable with an older version
+(`<dir of wake-worker>/.build-cache/wake/models`), move them to the standard
+folder or re-run `fetch-models <models>` there; any nonstandard base needs its
+printed path in `models_dir`. A custom `--models-dir <abs-path>` still works if
+you prefer another folder; use the same path in Modora (a custom `models_dir`
+never falls back).
 
 ## Wake engines
 

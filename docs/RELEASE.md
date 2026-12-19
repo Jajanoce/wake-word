@@ -39,10 +39,11 @@ no necesita Python ni `uv`: descarga y verifica los modelos con el propio binari
   `WAKE_CACHE_ROOT` y `HF_HOME` no redirigen los modelos del binario compilado.
 - Con `models_dir` por defecto (`models` o `""`), el worker verifica primero `<directorio de datos>/models`
   y, si el modelo falta o no verifica, cae a la carpeta fija del usuario (KWS y Whisper por separado).
-  Bajo `env_clear()` la ruta automática es `~/.local/share/modora-wake-word/models` (por `HOME` o el
-  home POSIX de `pwd`); si `fetch-models` usó un `XDG_DATA_HOME` personalizado o un override no visible,
-  usa como `models_dir` la base impresa salvo que sea esa ruta estándar; un `XDG_DATA_HOME` presente en
-  el entorno de lanzamiento sí se respeta.
+  Bajo `env_clear()` la ruta automática es solo la estándar POSIX
+  `~/.local/share/modora-wake-word/models` (por `HOME` o el home POSIX de `pwd`); si `fetch-models`
+  usó un `XDG_DATA_HOME` personalizado o un override no visible, usa como `models_dir` la base impresa
+  salvo que sea esa ruta estándar; un `XDG_DATA_HOME` presente en el entorno de lanzamiento sí se
+  respeta.
 - `--models-dir <ruta>` es opcional y es la carpeta base de modelos, con el mismo significado que el ajuste
   `models_dir` del mod: puede ser absoluta o relativa al directorio actual, y los modelos quedan en
   `<ruta>/<modelo>/...`. Un `models_dir` personalizado (incluida `./models`, distinta del literal
@@ -66,28 +67,33 @@ source env.sh
 uv run python -m wake_worker.fetch_models whisper-small  # también: whisper-base, kws
 ```
 Para el paquete de desarrollo que usa esa caché del repositorio, configura `models_dir` en Modora con esa
-ruta (personalizada); la release compilada con `fetch-models` en la carpeta fija estándar no necesita
+ruta (personalizada); la release compilada con `fetch-models` en la ruta estándar POSIX no necesita
 tocarlo. El worker nunca descarga modelos.
 
 ## Actualizar una instalación existente
 
-Por defecto los modelos viven fuera de la release, en `~/.local/share/modora-wake-word/models` (o
-`$XDG_DATA_HOME/modora-wake-word/models`), así que `--models-dir` ya no hace falta para conservarlos:
+Los modelos viven fuera de la release: en la ruta estándar POSIX
+`~/.local/share/modora-wake-word/models`, o en `$XDG_DATA_HOME/modora-wake-word/models` si el fetch usa
+un `XDG_DATA_HOME` absoluto no vacío; actualizar el paquete no los borra y `--models-dir` no hace falta
+para conservarlos:
 ```sh
-./wake-worker fetch-models whisper-small                # imprime la carpeta base fija
+./wake-worker fetch-models whisper-small                # imprime la carpeta base
 ```
 - Para actualizar, inspecciona, aprueba y actualiza el nuevo paquete desde Modora (`mod.json` +
-  `wake-worker`); no edites a mano el almacén de paquetes del host. Con el ajuste por defecto la
-  carpeta fija se encuentra automáticamente; los modelos se conservan y no hace falta descargarlos.
-- Si vuelves a ejecutar `./wake-worker fetch-models <modelos>` sobre esa carpeta fija, los modelos ya
+  `wake-worker`); no edites a mano el almacén de paquetes del host. Con el ajuste por defecto, solo la
+  ruta estándar POSIX `~/.local/share/modora-wake-word/models` se encuentra automáticamente, sin editar
+  Settings; una base no estándar (por ejemplo un `XDG_DATA_HOME` personalizado visible solo en tu
+  terminal, o un `--models-dir` personalizado) necesita `models_dir` con la base impresa.
+- Si vuelves a ejecutar `./wake-worker fetch-models <modelos>` sobre esa carpeta, los modelos ya
   verificados quedan intactos y solo se descargan los archivos nuevos o faltantes. Un archivo local que
-  no coincide no se sobrescribe: quítalo a mano y reintenta.
+  no coincide no se sobrescribe: quítalo a mano y reintenta. Reaplicar fetch solo necesita `models_dir`
+  si la base es no estándar; la ruta estándar POSIX sigue siendo automática.
 - Si con una versión anterior descargaste modelos junto al ejecutable
-  (`<directorio de wake-worker>/.build-cache/wake/models`), muévelos a la carpeta fija
-  (`~/.local/share/modora-wake-word/models` o `$XDG_DATA_HOME/modora-wake-word/models`) o vuelve a
-  ejecutar `./wake-worker fetch-models <modelos>` para descargarlos en esa carpeta fija; con el ajuste
-  por defecto se encuentran automáticamente sin editar Settings. Ese destino junto al ejecutable ya no se
-  usa.
+  (`<directorio de wake-worker>/.build-cache/wake/models`), muévelos a la ruta estándar
+  (`~/.local/share/modora-wake-word/models`) o vuelve a ejecutar `./wake-worker fetch-models <modelos>`
+  en la base que prefieras; la ruta estándar POSIX se encuentra automáticamente sin editar Settings,
+  mientras que una base no estándar (incluido un `XDG_DATA_HOME` personalizado) necesita su ruta impresa
+  en `models_dir`. Ese destino junto al ejecutable ya no se usa.
 - `--models-dir /ruta/absoluta-fija/models` sigue disponible si prefieres otra carpeta fija; usa la misma
   ruta en Modora y en el comando (una ruta personalizada no hace fallback).
 
