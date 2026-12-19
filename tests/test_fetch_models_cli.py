@@ -56,6 +56,20 @@ def test_usage_errors_are_clean_stderr_only_and_never_download(tmp_path, monkeyp
     assert code == 2 and out.getvalue() == "" and err.getvalue().strip() and calls == []
     assert sorted(tmp_path.iterdir()) == []
 
+@pytest.mark.parametrize("args", [
+    ["fetch-models", "kws", "--models-dir", ""], ["fetch-models", "kws", "--models-dir="],
+], ids=["separate", "equals"])
+def test_empty_models_dir_is_a_usage_error_before_any_work(tmp_path, monkeypatch, args):
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("empty --models-dir must stop before any path/verify/download work")
+    monkeypatch.setattr(fetch_models, "resolve_cli_root", forbidden)
+    monkeypatch.setattr(fetch_models, "download", forbidden)
+    monkeypatch.setattr(models, "verify", forbidden)
+    out, err = io.StringIO(), io.StringIO()
+    code = fetch_models.cli(args, environ={}, cwd=tmp_path, frozen=False, out=out, err=err)
+    assert code == 2 and out.getvalue() == "" and "must not be empty" in err.getvalue()
+    assert sorted(tmp_path.iterdir()) == []
+
 def test_unknown_subcommand_with_empty_environment_prints_nothing_on_stdout(tmp_path):
     process = run_cli(["frobnicate"], tmp_path)
     assert process.returncode == 2 and process.stdout == b""

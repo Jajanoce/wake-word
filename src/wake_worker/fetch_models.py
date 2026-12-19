@@ -140,6 +140,12 @@ def resolve_cli_root(
     return models.resolve_root(None, environ=source, cwd=base)
 
 
+def _nonempty_models_dir(value: str) -> str:
+    if value == "":
+        raise argparse.ArgumentTypeError("must not be empty")
+    return value
+
+
 def _cli_parser(prog: str = "wake-worker") -> argparse.ArgumentParser:
     names = ", ".join(sorted(models.MODELS))
     parser = argparse.ArgumentParser(
@@ -166,9 +172,9 @@ def _cli_parser(prog: str = "wake-worker") -> argparse.ArgumentParser:
         help=f"model(s) to download: {names}",
     )
     fetch.add_argument(
-        "--models-dir", metavar="PATH",
+        "--models-dir", metavar="PATH", type=_nonempty_models_dir,
         help=(
-            "models base directory (same meaning as the mod's models_dir; "
+            "non-empty models base directory (same meaning as the mod's models_dir; "
             "absolute, or relative to the current directory)"
         ),
     )
