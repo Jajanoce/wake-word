@@ -172,7 +172,7 @@ file:
 | `phrase` | string, up to 64 characters after trim; empty or whitespace-only means the default | `"Makise"` | S6 wake phrase |
 | `engine` | `whisper`, `kws` | `"whisper"` | wake engine; `energy` is accepted for tests only and never advertised |
 | `whisper_model` | `base`, `small` | `"small"` | CTranslate2 model for the Whisper engine and every capture |
-| `device` | `auto`, `cpu`, `cuda` | `"auto"` | `auto` tries CUDA `float16` and falls back to CPU `int8` |
+| `device` | `auto`, `cpu`, `cuda` | `"auto"` | `auto` verifies the CUDA runtime (preload plus both cuBLAS sonames) before choosing CUDA `float16`; a runtime or first-inference CUDA failure falls back to CPU `int8` |
 | `handoff` | JSON boolean | `true` | reuse the detected wake segment for `capture` (T7) |
 | `dev_wav_path` | string | `""` | developer-only WAV source instead of the microphone; `""` uses the lease's `device` |
 | `models_dir` | string | `"models"` | models root; absolute, or relative to the cwd. `"models"` is `<cwd>/models` (`data/<id>/models`) in host mode; `""` is accepted and means the same default |
@@ -245,7 +245,7 @@ They apply only when `launch-settings.json` is absent or invalid:
 | --- | --- |
 | `WAKE_ENGINE` | `whisper` (default), `kws`, or `energy`. `whisper` transcribes each VAD segment; `kws` is the opt-in low-power streaming sherpa-onnx keyword spotter; `energy` is the test-only placeholder. |
 | `WAKE_WHISPER_MODEL` | `small` (default) or `base`: which pinned CTranslate2 Whisper model the Whisper engine and every capture transcriber use. |
-| `WAKE_DEVICE` | `auto` (default), `cpu`, or `cuda`. `auto` tries CUDA and falls back to CPU `int8`; an explicit device never falls back. |
+| `WAKE_DEVICE` | `auto` (default), `cpu`, or `cuda`. `auto` verifies the CUDA runtime before choosing CUDA `float16` and falls back to CPU `int8` on a runtime or first-inference CUDA failure; an explicit device never falls back. |
 | `WAKE_PHRASE` | S6 wake phrase; defaults to `Makise`. It reaches both real engines, and each derives its hint prompt from it (`Vocabulario: Makise.`). The energy placeholder ignores it. |
 | `WAKE_DEV_WAV` | Developer-only audio: a 16 kHz mono 16-bit WAV replayed block by block through `WavFileSource`. Unset means the lease's `device` selects the microphone backend (see [Microphone backend](#microphone-backend)). |
 | `WAKE_HANDOFF` | `on` (default) or `off`: answer `capture` from the VAD segment that produced the wake (one-breath «Makise, abre la ventana») instead of recording a second utterance. Note the file uses a JSON boolean, the variable `on`/`off`. See [Wake-utterance handoff](#wake-utterance-handoff-t7). |
@@ -709,9 +709,13 @@ or `-inf` logprob gives 0.0). Empty or near-silent audio (RMS ≤ 0.001, about
 already-loaded model, so `WAKE_ENGINE=whisper` holds exactly one model in memory;
 the capture path in every real engine passes the same phrase prompt.
 
-Device handling matches the legacy lab's strictness: `auto` tries CUDA
-`float16` and only then CPU `int8` (recording `actual_device`,
-`actual_compute_type` and the CUDA error on `WhisperEngine`); an explicit `cuda`
+Device handling matches the legacy lab's strictness: `auto` verifies that the
+CUDA runtime is usable (`wake_worker.cuda_libs.check_cuda_runtime()` opens
+`libcublas.so.12` and `libcublasLt.so.12` after the preload) before choosing CUDA
+`float16`; if preload, the runtime probe, model load or a recognized CUDA error
+in the first inference fails, it loads CPU `int8` once and retries the lazy
+segment transcription, discarding any partial output (recording `actual_device`,
+`actual_compute_type` and the CUDA error on `WhisperEngine`). An explicit `cuda`
 raises `WhisperStartupError` instead of silently falling back, and the worker
 exits 4.
 
@@ -724,7 +728,9 @@ CUDA, driver or `PATH`/`LD_LIBRARY_PATH` change is involved.
 CTranslate2 4.9.2 `dlopen`s `libcublas.so.12` by soname from a directory the
 loader does not search, so `wake_worker.cuda_libs.preload_cuda_libraries()` maps
 every `nvidia/*/lib/*.so*` file with `ctypes.CDLL(..., RTLD_GLOBAL)` before the
-first CUDA call. Without it the first inference fails with
+first CUDA call, and `check_cuda_runtime()` opens both cuBLAS sonames by name to
+verify the runtime before a CUDA model is chosen. Without it the first inference
+fails with
 `RuntimeError: Library libcublas.so.12 is not found or cannot be loaded`.
 CTranslate2 4.9.2 references no cuDNN symbol, so cuDNN is not installed.
 
@@ -732,7 +738,8 @@ Observed with an RTX 5070 Ti (driver 620.85.02): `WAKE_DEVICE=cuda` loads
 `cuda/float16`, the wheel contains the sm_120 kernels, and the first inference of
 a 2.5 s utterance took ~419 ms (driver warm-up) while the next took ~15 ms.
 `WAKE_DEVICE=auto` remains the default; on a machine without the NVIDIA wheel the
-CUDA attempt fails, is logged, and CPU `int8` is used.
+runtime probe fails, is logged, and CPU `int8` is used without waiting for an
+inference error.
 
 Smoke measurements on the Piper fixture (`tests/speech.py`, ~2.5 s, one
 utterance): base CPU `int8` 259 ms / score 0.788; small CPU `int8` 672 ms /

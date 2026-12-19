@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 
 import speech
-from wake_worker import models
+from wake_worker import cuda_libs, models
 from wake_worker.core.matcher import normalize
 from wake_worker.detectors import (
     Detection,
@@ -43,6 +43,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def no_preload() -> list[Path]:
     return []
+
+
+def no_check() -> None:
+    return None
+
+
+def cuda_library_error(stage: str) -> cuda_libs.CudaLibraryError:
+    soname = "libcublas.so.12" if stage == "preload" else "libcublasLt.so.12"
+    prefix = "cannot preload " if stage == "preload" else ""
+    return cuda_libs.CudaLibraryError(f"{prefix}{soname}: cannot open shared object file")
 
 
 @dataclasses.dataclass
@@ -72,6 +82,29 @@ class FakeModel:
         return iter([FakeSegment(self._text, self._avg_logprob)]), types.SimpleNamespace()
 
 
+class FailingModel(FakeModel):
+    """A model whose inference fails on call or lazily after a partial segment."""
+
+    def __init__(
+        self, error: BaseException, *, device: str = "cuda",
+        compute_type: str = "float16", on_iteration: bool = False,
+    ) -> None:
+        super().__init__(device, compute_type)
+        self.error = error
+        self.on_iteration = on_iteration
+
+    def transcribe(self, audio, **kwargs):
+        self.calls.append(kwargs)
+        if not self.on_iteration:
+            raise self.error
+
+        def segments():
+            yield FakeSegment(" parcial", -0.2)
+            raise self.error
+
+        return segments(), types.SimpleNamespace()
+
+
 class FakeEngine:
     """A transcript source shaped like `WhisperEngine`, with no model at all."""
 
@@ -90,13 +123,18 @@ class FakeEngine:
         return self.text, self.confidence
 
 
-def make_engine(factory, **kwargs) -> WhisperEngine:
-    return WhisperEngine(
-        "unused-model-dir",
-        model_factory=factory,
-        preload_libraries=no_preload,
-        **kwargs,
-    )
+def make_engine(factory, *, preload=None, check=None, **kwargs) -> WhisperEngine:
+    kwargs.setdefault("preload_libraries", no_preload if preload is None else preload)
+    kwargs.setdefault("check_runtime", no_check if check is None else check)
+    return WhisperEngine("unused-model-dir", model_factory=factory, **kwargs)
+
+
+def factory_for(attempts, cuda_model, cpu_model):
+    def factory(model_dir, device, compute_type):
+        attempts.append((device, compute_type))
+        return cuda_model if device == "cuda" else cpu_model
+
+    return factory
 
 
 def loud(seconds: float = 1.0) -> np.ndarray:
@@ -179,7 +217,13 @@ def test_an_explicit_cpu_device_does_not_try_cuda():
         attempts.append(device)
         return FakeModel(device, compute_type)
 
-    engine = make_engine(factory, device="cpu", compute_type="float32")
+    engine = make_engine(
+        factory,
+        device="cpu",
+        compute_type="float32",
+        preload=lambda: attempts.append("preload"),
+        check=lambda: attempts.append("check"),
+    )
 
     assert attempts == ["cpu"]
     assert (engine.actual_device, engine.actual_compute_type) == ("cpu", "float32")
@@ -197,6 +241,219 @@ def test_wrong_device_after_loading_is_a_startup_error():
 
     with pytest.raises(WhisperStartupError):
         make_engine(factory, device="cuda")
+
+
+@pytest.mark.parametrize(
+    "failing,expected_order,missing",
+    [
+        ("preload", ["preload", "load:cpu"], "libcublas.so.12"),
+        ("check", ["preload", "check", "load:cpu"], "libcublasLt.so.12"),
+    ],
+)
+def test_auto_skips_cuda_when_runtime_is_unusable(failing, expected_order, missing):
+    order: list[str] = []
+
+    def preload():
+        order.append("preload")
+        if failing == "preload":
+            raise cuda_library_error(failing)
+
+    def check():
+        order.append("check")
+        if failing == "check":
+            raise cuda_library_error(failing)
+
+    def factory(model_dir, device, compute_type):
+        order.append(f"load:{device}")
+        return FakeModel(device, compute_type)
+
+    engine = make_engine(factory, device="auto", preload=preload, check=check)
+
+    assert order == expected_order
+    assert (engine.actual_device, engine.actual_compute_type) == ("cpu", "int8")
+    assert missing in str(engine.load_error)
+
+
+@pytest.mark.parametrize(
+    "device,available,attempts_expected,state,error",
+    [
+        ("auto", False, [("cpu", "int8")], ("cpu", "int8"), "libcublas"),
+        ("auto", True, [("cuda", "float16")], ("cuda", "float16"), None),
+        ("cuda", True, [("cuda", "float16")], ("cuda", "float16"), None),
+    ],
+)
+def test_default_runtime_check_opens_both_cublas_sonames(
+    monkeypatch, device, available, attempts_expected, state, error
+):
+    opened: list[str] = []
+
+    def fake_cdll(soname: str, *args, **kwargs):
+        opened.append(soname)
+        if not available:
+            raise OSError(f"{soname}: cannot open shared object file")
+        return object()
+
+    monkeypatch.setattr(cuda_libs.ctypes, "CDLL", fake_cdll)
+    attempts: list[tuple[str, str]] = []
+    engine = WhisperEngine(
+        "unused-model-dir",
+        device=device,
+        model_factory=factory_for(
+            attempts, FakeModel("cuda", "float16"), FakeModel("cpu", "int8")
+        ),
+        preload_libraries=lambda: opened.append("preload"),
+    )
+
+    assert opened == ["preload", "libcublas.so.12", "libcublasLt.so.12"]
+    assert attempts == attempts_expected
+    assert (engine.actual_device, engine.actual_compute_type) == state
+    if error is None:
+        assert engine.load_error is None
+    else:
+        assert error in str(engine.load_error)
+
+
+@pytest.mark.parametrize("failing", ["preload", "check"])
+def test_explicit_cuda_without_runtime_is_a_startup_error(failing):
+    attempts: list[tuple[str, str]] = []
+
+    def preload():
+        if failing == "preload":
+            raise cuda_library_error(failing)
+
+    def check():
+        if failing == "check":
+            raise cuda_library_error(failing)
+
+    with pytest.raises(WhisperStartupError) as raised:
+        make_engine(
+            factory_for(
+                attempts, FakeModel("cuda", "float16"), FakeModel("cpu", "int8")
+            ),
+            device="cuda",
+            preload=preload,
+            check=check,
+        )
+
+    assert attempts == []
+    assert "cuda" in str(raised.value).lower()
+    assert "libcublas" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "error,on_iteration,missing",
+    [
+        pytest.param(
+            RuntimeError("CUDA driver version is insufficient for CUDA runtime version"),
+            False,
+            "CUDA driver",
+            id="call-driver",
+        ),
+        pytest.param(
+            RuntimeError("Library libcublas.so.12 is not found or cannot be loaded"),
+            True,
+            "libcublas.so.12",
+            id="lazy-cublas",
+        ),
+    ],
+)
+def test_auto_falls_back_to_cpu_int8_on_first_cuda_inference_failure(
+    error, on_iteration, missing
+):
+    attempts: list[tuple[str, str]] = []
+    cuda_model = FailingModel(error, on_iteration=on_iteration)
+    cpu_model = FakeModel("cpu", "int8", text=" Makise", avg_logprob=-0.2)
+    engine = make_engine(factory_for(attempts, cuda_model, cpu_model), device="auto")
+
+    text, confidence = engine.transcribe(loud(), initial_prompt="Vocabulario: Makise.")
+
+    assert text == "Makise" and "parcial" not in text
+    assert confidence == pytest.approx(math.exp(-0.2))
+    assert attempts == [("cuda", "float16"), ("cpu", "int8")]
+    assert (engine.actual_device, engine.actual_compute_type) == ("cpu", "int8")
+    assert missing in str(engine.load_error)
+    assert len(cuda_model.calls) == 1
+    assert len(cpu_model.calls) == 1
+    assert cpu_model.calls[0]["initial_prompt"] == "Vocabulario: Makise."
+    assert cpu_model.calls[0]["language"] == "es"
+
+    assert engine.transcribe(loud())[0] == "Makise"
+    assert attempts == [("cuda", "float16"), ("cpu", "int8")]
+    assert len(cuda_model.calls) == 1
+    assert len(cpu_model.calls) == 2
+
+
+def test_shared_engine_fallback_updates_detector_and_transcriber():
+    attempts: list[tuple[str, str]] = []
+    cuda_model = FailingModel(RuntimeError("CUBLAS_STATUS_NOT_INITIALIZED"))
+    cpu_model = FakeModel("cpu", "int8", text=" Makise", avg_logprob=-0.1)
+    engine = make_engine(factory_for(attempts, cuda_model, cpu_model), device="auto")
+    detector = WhisperDetector("unused-model-dir", engine=engine)
+    transcriber = WhisperTranscriber(engine)
+
+    detection = detector.detect(loud())
+
+    assert detection is not None and detection.word == "Makise"
+    assert (detector.actual_device, detector.actual_compute_type) == ("cpu", "int8")
+    text, confidence = transcriber.transcribe(loud())
+    assert (text, confidence) == ("Makise", pytest.approx(math.exp(-0.1)))
+    assert attempts == [("cuda", "float16"), ("cpu", "int8")]
+    assert len(cuda_model.calls) == 1
+
+
+def test_auto_falls_back_once_when_the_cpu_retry_also_fails():
+    attempts: list[tuple[str, str]] = []
+    cuda_model = FailingModel(RuntimeError("CUDA driver version is insufficient"))
+    cpu_model = FailingModel(
+        RuntimeError("model inference failed"), device="cpu", compute_type="int8"
+    )
+    engine = make_engine(factory_for(attempts, cuda_model, cpu_model), device="auto")
+
+    with pytest.raises(RuntimeError, match="model inference failed"):
+        engine.transcribe(loud())
+
+    assert attempts == [("cuda", "float16"), ("cpu", "int8")]
+    assert (engine.actual_device, engine.actual_compute_type) == ("cpu", "int8")
+    assert len(cuda_model.calls) == 1
+    assert len(cpu_model.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "error,on_iteration",
+    [
+        pytest.param(ValueError("audio data must be finite"), False, id="data"),
+        pytest.param(RuntimeError("model file is corrupt"), False, id="model"),
+        pytest.param(RuntimeError("decoder failed"), False, id="inference"),
+        pytest.param(RuntimeError("invalid token data"), True, id="lazy-iterator"),
+    ],
+)
+def test_auto_does_not_retry_unrelated_inference_errors(error, on_iteration):
+    attempts: list[tuple[str, str]] = []
+    cuda_model = FailingModel(error, on_iteration=on_iteration)
+    cpu_model = FakeModel("cpu", "int8")
+    engine = make_engine(factory_for(attempts, cuda_model, cpu_model), device="auto")
+
+    with pytest.raises(type(error)) as raised:
+        engine.transcribe(loud())
+
+    assert raised.value is error
+    assert attempts == [("cuda", "float16")]
+    assert (engine.actual_device, engine.actual_compute_type) == ("cuda", "float16")
+    assert cpu_model.calls == []
+
+
+def test_explicit_cuda_does_not_fall_back_when_inference_fails():
+    attempts: list[tuple[str, str]] = []
+    cuda_model = FailingModel(RuntimeError("CUDA driver version is insufficient"))
+    engine = make_engine(
+        factory_for(attempts, cuda_model, FakeModel("cpu", "int8")), device="cuda"
+    )
+
+    with pytest.raises(RuntimeError, match="CUDA driver"):
+        engine.transcribe(loud())
+
+    assert attempts == [("cuda", "float16")]
+    assert (engine.actual_device, engine.actual_compute_type) == ("cuda", "float16")
 
 
 # --- decoding and silence -------------------------------------------------
