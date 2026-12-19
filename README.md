@@ -1,10 +1,104 @@
-# wake_worker
+# Modora Wake Word (`modora.wake`)
 
-Standalone wake-word detector worker for Utsuwa (Linux only). The host launches it
-as a child process and speaks to it over a stdout pipe; the seam protocol lives in
-`src/wake_worker/protocol.py` and stdout carries protocol bytes only. Its reusable
-core (ring buffer, Silero VAD, segmenter, phrase matcher) is in
-`src/wake_worker/core/`.
+Wake Word is the wake-word and local voice-transcription mod for **Modora** on
+Linux (x86_64). Once installed and started, it listens to the microphone and,
+when it hears the configured wake phrase (the default is `Makise`), records what
+you say next and transcribes it locally with Whisper (`faster-whisper`), using
+Silero VAD to find speech. Modora then sends that transcript as your chat
+message, so you can talk to your companion hands-free.
+
+With the **handoff** setting on (the default), saying the phrase and the request
+in one breath, for example "Makise, what time is it?", is transcribed from the
+same speech segment, and the wake phrase itself is removed from the transcript.
+
+An optional, experimental **barge-in** lets the wake word interrupt the
+companion's spoken reply: turn on **Interrupt her reply with the wake word** for
+the `modora.wake` entry in **Settings → Mods**. It is off by default and meant
+for use with headphones.
+
+Everything runs locally: the mod never sends audio anywhere, and Modora never
+downloads models for it.
+
+The compiled worker is a child process that Modora's Mod Host launches and talks
+to over a stdout pipe. The seam protocol lives in `src/wake_worker/protocol.py`,
+and stdout carries protocol bytes only. Its reusable core (ring buffer, Silero
+VAD, segmenter, phrase matcher) is in `src/wake_worker/core/`.
+
+## Install and use in Modora
+
+The release package `modora.wake` is a compiled binary, so using it needs no
+Python and no `uv`.
+
+### Requirements
+
+- Linux x86_64 with glibc 2.28 or newer, `libstdc++` and PortAudio.
+- Modora for Linux (desktop app).
+- A microphone, and an internet connection once, to download the models.
+- For GPU inference, a working NVIDIA driver with CUDA 12 libraries. With the
+  default `device: auto`, the mod checks the CUDA runtime and safely falls back
+  to the CPU if it is missing or fails.
+
+### 1. Download the release
+
+Download `modora.wake-<version>-linux-x86_64.tar.gz` and `SHA256SUMS` from the
+[releases of this repository](https://github.com/Jajanoce/modora-wake-word/releases),
+check the archive and extract it:
+
+```sh
+sha256sum --check --strict SHA256SUMS
+tar -xzf modora.wake-<version>-linux-x86_64.tar.gz
+```
+
+This gives you a `modora.wake/` folder with `mod.json` and the `wake-worker`
+binary.
+
+### 2. Download the models
+
+Models are not bundled. From the extracted folder, run:
+
+```sh
+cd modora.wake
+./wake-worker fetch-models whisper-small
+```
+
+By default the models go to `~/.local/share/modora-wake-word/models`. Keep this
+folder if you move or delete the extracted release. Details, other models
+(`whisper-base`, `kws`) and custom folders are in [docs/RELEASE.md](docs/RELEASE.md).
+
+### 3. Import and activate the mod
+
+1. In Modora, open **Settings → Developer** and enable **Enable Mods
+   administration**. **Mods** then appears in the settings navigation.
+2. Open **Settings → Mods**, click **Import package**, enter the full local path
+   of `modora.wake/mod.json` (the file, not the folder or the archive), click
+   **Inspect package**, then **Approve and install**.
+3. Click **Activate**.
+
+### 4. Configure and start
+
+In the mod's settings you can leave the defaults: `models_dir` = `models` (the
+mod then finds the models in `~/.local/share/modora-wake-word/models` on its
+own), `device` = `auto`, `engine` = `whisper`, `whisper_model` = `small`. Set
+`phrase` to the wake word you want (for example `Maria`) and save.
+
+Click **Start process**. The state goes to `running` and the mod starts
+listening. Settings are read at start only: after changing one, stop and start
+the process again.
+
+### 5. Talk to your companion
+
+Say the wake phrase followed by your request. The transcript is sent to Modora
+as a chat message, and the reply needs a configured chat provider.
+
+### Updating and removing
+
+- **Update:** import the new `mod.json` from **Settings → Mods** and approve the
+  update. Models in `~/.local/share/modora-wake-word/models` stay in place.
+- **Uninstall** keeps the mod's data; **Purge** deletes the mod's private data
+  directory, but not the models in the per-user folder outside it.
+
+Error codes shown in the Process panel are listed in
+[Last error in the Process panel](#last-error-in-the-process-panel).
 
 ## Development
 
@@ -44,7 +138,7 @@ was downloaded for them; the skips, by cause:
 
 No skip comes from `ffmpeg` in this run: `tests/speech.py` looks for it too, but
 reports the missing Piper binary first. None of these skips affects installing
-and using the mod in the Utsuwa UI; they matter to those tests and to the
+and using the mod in the Modora UI; they matter to those tests and to the
 [engine bench](#engine-bench-d-w2-s5), which also needs Piper. The 17 model
 tests would run if the models were placed in `<repo>/.build-cache/wake/models`.
 
@@ -54,7 +148,7 @@ The wire is the frozen process-mod seam v0,
 [`coordination/PROCESS-MOD-SEAM-V0.md`](../../coordination/PROCESS-MOD-SEAM-V0.md)
 at `2a41b5b354b176803a0e608f075cac2132ea115c` (host `feat/mod-host-process`).
 That path is relative to this repository checked out as `mods/wake-word` in the
-Utsuwa Modded workspace: the seam lives in the workspace root and is not part of
+Modora workspace: the seam lives in the workspace root and is not part of
 this repository.
 `tests/seam_vectors.py` copies the spec's constants, closed sets and Appendix A
 vectors, and `tests/test_seam_vectors.py` pins the implementation to them, so no
@@ -338,10 +432,11 @@ one-time module/JIT load.
 - When the developer WAV runs out, the stream stays open but is no longer read;
 the worker keeps answering host messages and a `capture` is discarded.
 
-## Install and use in Utsuwa (developer package, local use)
+## Install and use from source (developer package, local use)
 
-End-to-end path from this repository to a running mod in the Utsuwa mod
-administration UI. It stays a developer package: the entry bakes absolute paths
+End-to-end path from this repository to a running mod in the Modora mod
+administration UI. Users of the release package should follow
+[Install and use in Modora](#install-and-use-in-modora) instead. It stays a developer package: the entry bakes absolute paths
 of this machine, so it is not relocatable and not distributable (D-W3). The
 build mechanics, the atomic publish and the manifest fields are in
 [Developer test package](#developer-test-package-host-i6-developer-only) below.
@@ -453,9 +548,8 @@ Pause/Resume microphone and Stop process are on the same panel.
 ### Step 6: use it
 
 Say the phrase followed by the request, for example "Makise, ...". The worker
-proposes the transcript to the host, and the host places it in the chat composer
-(observed in the host's own validation with a synthetic worker; a real chat turn
-needs a configured provider). The real microphone and voice are **not validated
+proposes the transcript to the host, and Modora sends it as a chat
+message (a reply needs a configured provider). The real microphone and voice are **not validated
 yet** (owner check P-A12).
 
 ### How the install works
@@ -474,9 +568,9 @@ update.
 The worker's working directory is the host's private data directory,
 `<app data>/mods/v1/data/modora.wake/`, where the host writes
 `launch-settings.json` before every start. There is no hot reload: after
-changing a setting, Stop and Start. `<app data>` is the Utsuwa application data
-directory of the build you run (for the `core/develop` build the identifier is
-`com.utsuwa.app`; confirm it on your machine). Uninstall keeps the data
+changing a setting, Stop and Start. `<app data>` is the Modora application data
+directory of the build you run (the identifier is
+`com.modora.app`; confirm it on your machine). Uninstall keeps the data
 directory; Purge deletes it, including `models/` and relative custom paths inside
 it. Only paths outside `data/<id>` survive.
 
@@ -516,8 +610,8 @@ again by hand after fixing the cause.
 
 `src/wake_worker/package/` builds the package the mod host imports and launches
 (host increment I6). It is a **developer-only** package: not distributable. The
-end-to-end install-and-use path in the Utsuwa administration UI is
-[above](#install-and-use-in-utsuwa-developer-package-local-use).
+end-to-end install-and-use path in the Modora administration UI is
+[above](#install-and-use-from-source-developer-package-local-use).
 
 ```sh
 source env.sh
