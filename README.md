@@ -538,6 +538,23 @@ interpreter, a zipapp or a compiled bundle) is still the open owner decision
 **D-W3**. The test suite builds the package into a temporary root and drives
 `run.sh` with an empty environment through the real frame codec.
 
+## Release package (Linux x86_64)
+
+`src/wake_worker/package/build_release.py` builds the reproducible package in an
+isolated CPU-only venv from `uv.lock` (no GPU extra) and pinned
+`release-build-requirements.txt` (PyInstaller 6.22.3 and hooks), with fixed
+`SOURCE_DATE_EPOCH`/`PYTHONHASHSEED`:
+`source env.sh && uv run python src/wake_worker/package/build_release.py`.
+
+It writes only `.build-cache/wake/release/utsuwa.wake/`: `mod.json` (shared
+`manifest.template.json` except `entry: "wake-worker"` and one linux/x86_64
+`platforms` row with the binary SHA-256) and one regular `wake-worker` (no
+symlinks). It rejects non-Linux hosts, over 256 MiB, models, CUDA/NVIDIA and
+bundled host system libraries/PortAudio, checking archive entry names and
+supplied provenance source paths (not a cryptographic binding; real builds use
+provenance from the same private build directory). Runtime: Linux x86_64, glibc >= 2.28, libstdc++ >=
+GLIBCXX_3.4.22, PortAudio; host import remains GUI-only: no headless route exists.
+
 ## Wake engines
 
 `src/wake_worker/detectors/` holds the `Detector` seam and its implementations:
@@ -838,8 +855,8 @@ reason when `piper`, the voice or `ffmpeg` is missing.
 - `src/wake_worker/settings.py` — the host's `launch-settings.json`: strict
   validation, the environment fallback, the safe-default fallback and its one
   stderr line, and the reported source that selects the models-root mode.
-- `src/wake_worker/package/` — the developer-only manifest v2
-  (`manifest.template.json`) and its builder `build_dev_package.py`.
+- `src/wake_worker/package/` — shared manifest v2 (`manifest.template.json`), developer
+  builder `build_dev_package.py`, release `build_release.py` + `wake_worker.spec` + pins.
 - `src/wake_worker/__main__.py` — the process entry point: claims stdout, configures
   stderr logging, loads `launch-settings.json` (or the environment), exports the
   documented `EXIT_CODES`, and exits with `Worker.run()`'s code.
