@@ -1,4 +1,4 @@
-# Wake Word (`modora.wake`)
+# Wake Word
 
 Wake Word is the wake-word and local voice-transcription mod for **Modora** on
 Linux (x86_64). Once installed and started, it listens to the microphone and,
@@ -41,7 +41,7 @@ Python and no `uv`.
 ### 1. Download the release
 
 Download `modora.wake-<version>-linux-x86_64.tar.gz` and `SHA256SUMS` from the
-[releases of this repository](https://github.com/Jajanoce/modora-wake-word/releases),
+[releases of this repository](https://github.com/Jajanoce/wake-word/releases),
 check the archive and extract it:
 
 ```sh
