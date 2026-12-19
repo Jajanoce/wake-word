@@ -117,8 +117,11 @@ def verify_artifact(artifact: Path, provenance: Path) -> tuple[int, str]:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
     return size, digest
 def _glibc_ok(elf: Path, readelf: str) -> None:
-    run = subprocess.run([readelf, "--version-info", "--wide", str(elf)], capture_output=True, text=True,
-                         env={"LC_ALL": "C"}, check=False)
+    try:
+        run = subprocess.run([readelf, "--version-info", "--wide", str(elf)], capture_output=True, text=True,
+                             env={"LC_ALL": "C"}, check=False)
+    except FileNotFoundError as exc:
+        raise BuildError(f"readelf is not available to verify the glibc 2.28 floor: {readelf}") from exc
     block = re.search(r"Version needs section(.*?)(?=Version (?:definition|symbols) section|\Z)", run.stdout, re.S)
     versions = [tuple(map(int, v.split("."))) for v in re.findall(r"Name:\s+GLIBC_([0-9]+(?:\.[0-9]+)*)", block.group(1))] if block else []
     _fail_if(run.returncode != 0 or not versions, f"unknown glibc analysis for {elf}: {run.stderr.strip()}")
@@ -134,6 +137,22 @@ def _verify_glibc(artifact: Path, provenance: Path, readelf: str) -> None:
                     targets.append(path)
     for target in targets:
         _glibc_ok(target, readelf)
+def _smoke_boot(executable: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="wake-release-smoke-") as directory:
+        try:
+            run = subprocess.run([str(executable)], cwd=directory, env={}, stdin=subprocess.DEVNULL,
+                                 capture_output=True, timeout=30, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise BuildError(f"smoke boot timed out after 30s: {executable}") from exc
+        except FileNotFoundError as exc:
+            raise BuildError(f"smoke boot executable not found: {executable}") from exc
+    stderr = run.stderr.decode("utf-8", errors="replace").strip()
+    _fail_if(run.returncode != 4,
+             f"smoke boot must exit 4 without models, got {run.returncode}: {stderr}")
+    _fail_if(run.stdout != b"", f"smoke boot must write no stdout, got {run.stdout!r}")
+    expected = b"engine configuration failed: whisper-small model is not usable"
+    _fail_if(expected not in run.stderr or b"Traceback" in run.stderr,
+             f"smoke boot missing expected diagnostic: {stderr}")
 def build_manifest(digest: str) -> dict:
     manifest = json.loads(TEMPLATE.read_text(encoding="utf-8"))
     manifest["entry"] = ARTIFACT
@@ -158,7 +177,8 @@ def _publish(staging: Path, package: Path) -> None:
         raise
     if previous is not None:
         shutil.rmtree(previous)
-def package_artifact(artifact: Path, provenance: Path, out_root: str | Path) -> tuple[Path, str, int]:
+def package_artifact(artifact: Path, provenance: Path, out_root: str | Path,
+                     *, verify_boot: bool = False) -> tuple[Path, str, int]:
     root = check_cache_path(out_root, "an output root")
     size, digest = verify_artifact(artifact, provenance)
     package = root / MOD_ID
@@ -172,6 +192,8 @@ def package_artifact(artifact: Path, provenance: Path, out_root: str | Path) -> 
         with (staging / MAIN_MANIFEST).open("xb") as handle:
             handle.write((json.dumps(build_manifest(digest), indent=2) + "\n").encode("utf-8"))
         os.chmod(staging / MAIN_MANIFEST, 0o600)
+        if verify_boot:
+            _smoke_boot(staging / ARTIFACT)
         _publish(staging, package)
     finally:
         if staging.exists() and not staging.is_symlink():
@@ -215,7 +237,7 @@ def _build_and_package(out_root: str | Path) -> tuple[Path, str, int]:
               str(SPEC)], env)
         artifact = work / "dist" / ARTIFACT
         _verify_glibc(artifact, provenance, readelf)
-        return package_artifact(artifact, provenance, out_root)
+        return package_artifact(artifact, provenance, out_root, verify_boot=True)
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="build_release",
                                      description="Build the reproducible Linux x86_64 wake-worker release package.")

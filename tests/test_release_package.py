@@ -1,13 +1,12 @@
 """Public-command tests for the reproducible release package builder (Unit 2)."""
 from __future__ import annotations
-import hashlib, importlib.util, json, os, shutil, stat, struct, subprocess
+import hashlib, importlib.util, json, os, stat, struct, subprocess, sys
 from pathlib import Path
 import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / "src/wake_worker/package"
 RELEASE, REQUIREMENTS = PKG / "build_release.py", PKG / "release-build-requirements.txt"
 TEMPLATE, README, MOD_ID = PKG / "manifest.template.json", ROOT / "README.md", "utsuwa.wake"
-RELEASE_ARTIFACT = ROOT / ".build-cache" / "wake" / "release" / MOD_ID / "wake-worker"
 MAGIC, COOKIE, TOC = b"MEI\014\013\012\013\016", struct.Struct("!8sIIII64s"), struct.Struct("!IIIIBc")
 spec = importlib.util.spec_from_file_location("build_release", RELEASE)
 release = importlib.util.module_from_spec(spec)
@@ -47,6 +46,23 @@ def write_provenance(path: Path, binaries=None) -> Path:
 def artifact(tmp_path): return make_artifact(tmp_path / "wake-worker")
 @pytest.fixture
 def provenanced(tmp_path): return write_provenance(tmp_path / "provenance.json")
+@pytest.fixture
+def fake_readelf(tmp_path):
+    def write(name: str, lines: tuple[str, ...], returncode: int = 0) -> str:
+        path = tmp_path / name
+        body = "".join(f"printf '%s\\n' '{line}'\n" for line in lines) + f"exit {returncode}\n"
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+        return str(path)
+    return write
+@pytest.fixture
+def fake_boot(tmp_path):
+    def write(name: str, body: str) -> Path:
+        path = tmp_path / name
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+    return write
 def run(out, artifact, provenance):
     return release.main(["--out", str(out), "--artifact", str(artifact), "--provenance", str(provenance)])
 def snapshot(package):
@@ -153,20 +169,89 @@ def test_release_requirements_and_readme_pin_and_document_the_builder():
                   "wake-worker", "256 MiB", "GUI", "headless"):
         assert token in section
 def test_public_command_allows_selected_host_libpython(tmp_path, artifact):
-    lib = "/usr/lib/libpython3.12.so.1.0"
-    provenance = write_provenance(tmp_path / "prov.json", [{"dest": "libpython3.12.so.1.0", "source": lib}])
+    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    lib = f"/usr/lib/libpython{version}.so.1.0"
+    provenance = write_provenance(tmp_path / "prov.json", [{"dest": f"libpython{version}.so.1.0", "source": lib}])
     out = tmp_path / ".build-cache" / "out"
     assert run(out, artifact, provenance) == 0
-def test_glibc_floor_rejects_above_2_28_and_unknown_analysis(provenanced):
-    for readelf in ("/bin/false", shutil.which("readelf")):
-        with pytest.raises(release.BuildError, match="glibc"):
-            release._verify_glibc(Path("/bin/true"), provenanced, readelf)
-def test_model_free_boot_smoke_exits_4_with_no_stdout(tmp_path):
-    if not RELEASE_ARTIFACT.is_file():
-        pytest.skip("release artifact not built")
-    cwd, tmp = tmp_path / ".build-cache" / "cwd", tmp_path / ".build-cache" / "tmp"
-    cwd.mkdir(parents=True); tmp.mkdir()
-    p = subprocess.run([str(RELEASE_ARTIFACT)], stdin=subprocess.DEVNULL, capture_output=True,
-                       env={"TMPDIR": str(tmp)}, cwd=str(cwd), timeout=30, check=False)
-    assert (p.returncode, p.stdout) == (4, b"")
-    assert b"whisper-small" in p.stderr and b"Traceback" not in p.stderr
+def test_glibc_floor_accepts_2_28_and_rejects_above_and_unknown(tmp_path, provenanced, fake_readelf):
+    elf = tmp_path / "elf"
+    elf.write_bytes(b"\x7fELF")
+    release._verify_glibc(elf, provenanced, fake_readelf("ok", (
+        "Version needs section:", "  Name: GLIBC_2.28  Flags: none  Version: 2")))
+    above = fake_readelf("above", (
+        "Version needs section:", "  Name: GLIBC_2.34  Flags: none  Version: 2"))
+    with pytest.raises(release.BuildError, match="glibc requirement > 2.28"):
+        release._verify_glibc(elf, provenanced, above)
+    unknown = fake_readelf("unknown", (), returncode=1)
+    with pytest.raises(release.BuildError, match="unknown glibc analysis"):
+        release._verify_glibc(elf, provenanced, unknown)
+def test_glibc_floor_rejects_missing_readelf(tmp_path, provenanced):
+    with pytest.raises(release.BuildError, match="readelf"):
+        release._verify_glibc(tmp_path / "elf", provenanced, str(tmp_path / "missing-readelf"))
+DIAGNOSTIC = "engine configuration failed: whisper-small model is not usable"
+def test_smoke_boot_accepts_missing_model_exit_with_no_stdout_and_diagnostic(fake_boot):
+    executable = fake_boot("good", f"printf '%s\\n' '{DIAGNOSTIC} in /missing: model.bin: missing' >&2\nexit 4\n")
+    release._smoke_boot(executable)
+@pytest.mark.parametrize(("name", "body", "match"), [
+    ("wrong-exit", f"printf '%s\\n' '{DIAGNOSTIC}' >&2\nexit 1\n", "exit 4"),
+    ("stdout", f"printf '%s\\n' '{DIAGNOSTIC}' >&2\nprintf 'noise'\nexit 4\n", "stdout"),
+    ("diagnostic", "printf 'unexpected\\n' >&2\nexit 4\n", "diagnostic"),
+    ("traceback", f"printf '%s\\n' '{DIAGNOSTIC}' 'Traceback (most recent call last):' >&2\nexit 4\n",
+     "diagnostic"),
+])
+def test_smoke_boot_rejects_unexpected_boot(fake_boot, name, body, match):
+    with pytest.raises(release.BuildError, match=match):
+        release._smoke_boot(fake_boot(name, body))
+def test_smoke_boot_uses_fresh_cwd_empty_env_and_bounded_timeout(tmp_path, monkeypatch):
+    executable, seen = tmp_path / "wake-worker", {}
+    def fake_run(command, **kwargs):
+        seen.update(command=command, **kwargs)
+        assert Path(kwargs["cwd"]).is_dir() and list(Path(kwargs["cwd"]).iterdir()) == []
+        return subprocess.CompletedProcess(command, 4, b"", f"{DIAGNOSTIC}\n".encode())
+    monkeypatch.setattr(release.subprocess, "run", fake_run)
+    release._smoke_boot(executable)
+    assert seen["command"] == [str(executable)] and seen["env"] == {}
+    assert seen["stdin"] == subprocess.DEVNULL and seen["capture_output"] is True
+    assert seen["timeout"] == 30 and seen["check"] is False
+    assert not Path(seen["cwd"]).exists()
+def test_smoke_boot_rejects_timeout(tmp_path, monkeypatch):
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+    monkeypatch.setattr(release.subprocess, "run", timeout)
+    with pytest.raises(release.BuildError, match="timed out"):
+        release._smoke_boot(tmp_path / "wake-worker")
+@pytest.fixture
+def fake_build(tmp_path, monkeypatch):
+    cache = tmp_path / ".build-cache" / "wake"
+    monkeypatch.setattr(release, "CACHE_ROOT", cache)
+    monkeypatch.setattr(release.shutil, "which", lambda name: f"/fake/{name}")
+    monkeypatch.setattr(release, "_verify_glibc", lambda *args: None)
+    def fake_run(command, env):
+        if "PyInstaller" in command:
+            dist = Path(command[command.index("--distpath") + 1])
+            make_artifact(dist / release.ARTIFACT)
+            write_provenance(Path(env["WAKE_RELEASE_PROVENANCE"]))
+    monkeypatch.setattr(release, "_run", fake_run)
+    return cache
+@pytest.mark.parametrize("fail_smoke", [False, True])
+def test_fresh_build_smokes_staged_executable_before_publish(
+    tmp_path, monkeypatch, fake_build, fail_smoke
+):
+    out, seen = tmp_path / ".build-cache" / "out", {}
+    def smoke(executable):
+        seen["path"], seen["package_exists"] = executable, (out / MOD_ID).exists()
+        assert executable.name == release.ARTIFACT and executable.read_bytes().startswith(b"\x7fELF")
+        assert executable.parent != out / MOD_ID
+        if fail_smoke:
+            raise release.BuildError("smoke rejected")
+    monkeypatch.setattr(release, "_smoke_boot", smoke)
+    if fail_smoke:
+        with pytest.raises(release.BuildError, match="smoke rejected"):
+            release._build_and_package(out)
+        assert not (out / MOD_ID).exists()
+        assert not [p for p in out.iterdir() if p.name.startswith(f".{MOD_ID}.staging-")]
+    else:
+        package, _, _ = release._build_and_package(out)
+        assert package == out / MOD_ID and (package / release.ARTIFACT).is_file()
+    assert seen["path"].name == release.ARTIFACT and not seen["package_exists"]
