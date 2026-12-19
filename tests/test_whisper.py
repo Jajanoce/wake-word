@@ -10,11 +10,13 @@ cache and the local Piper voice; each skips with the exact missing reason.
 from __future__ import annotations
 
 import dataclasses
+import gc
 import math
 import os
 import subprocess
 import sys
 import types
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -383,6 +385,45 @@ def test_auto_falls_back_to_cpu_int8_on_first_cuda_inference_failure(
     assert len(cpu_model.calls) == 2
 
 
+@pytest.mark.parametrize("surface", ["constructor", "call", "lazy-iterator"])
+def test_auto_fallback_detaches_load_error_and_releases_cuda_model(surface):
+    class PayloadError(RuntimeError):
+        def __str__(self):
+            return self.args[0]
+
+    message = "CUDA driver version is insufficient"
+    error_refs: list[weakref.ref] = []
+    model_refs: list[weakref.ref] = []
+    cpu_model = FakeModel("cpu", "int8", text=" Makise", avg_logprob=-0.2)
+
+    def factory(model_dir, device, compute_type):
+        if device != "cuda":
+            return cpu_model
+        error = PayloadError(message, object())
+        error.__cause__ = LookupError("cause")
+        error.__context__ = LookupError("context")
+        error_refs.append(weakref.ref(error))
+        if surface == "constructor":
+            raise error
+        model = FailingModel(error, on_iteration=surface == "lazy-iterator")
+        model_refs.append(weakref.ref(model))
+        return model
+
+    engine = make_engine(factory, device="auto")
+    if surface != "constructor":
+        assert engine.transcribe(loud())[0] == "Makise"
+    assert (engine.actual_device, engine.actual_compute_type) == ("cpu", "int8")
+    gc.collect()
+    if model_refs:
+        assert model_refs[0]() is None
+    assert error_refs[0]() is None
+    diagnostic = engine.load_error
+    assert type(diagnostic) is RuntimeError and str(diagnostic) == message
+    assert diagnostic.args == (message,)
+    assert diagnostic.__traceback__ is None
+    assert diagnostic.__cause__ is None and diagnostic.__context__ is None
+
+
 def test_shared_engine_fallback_updates_detector_and_transcriber():
     attempts: list[tuple[str, str]] = []
     cuda_model = FailingModel(RuntimeError("CUBLAS_STATUS_NOT_INITIALIZED"))
@@ -409,8 +450,9 @@ def test_auto_falls_back_once_when_the_cpu_retry_also_fails():
     )
     engine = make_engine(factory_for(attempts, cuda_model, cpu_model), device="auto")
 
-    with pytest.raises(RuntimeError, match="model inference failed"):
+    with pytest.raises(RuntimeError, match="model inference failed") as raised:
         engine.transcribe(loud())
+    assert raised.value.__context__ is None
 
     assert attempts == [("cuda", "float16"), ("cpu", "int8")]
     assert (engine.actual_device, engine.actual_compute_type) == ("cpu", "int8")

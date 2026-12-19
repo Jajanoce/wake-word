@@ -164,14 +164,17 @@ class WhisperEngine:
 
         wanted = device
         if device == "auto":
+            diagnostic: RuntimeError | None = None
             try:
                 preload()  # the venv's NVIDIA wheels, before the first CUDA use
                 check()
                 model = self._load("cuda", compute_type or DEFAULT_CUDA_COMPUTE_TYPE)
                 wanted = "cuda"
             except Exception as exc:  # noqa: BLE001 - any CUDA start failure degrades
-                log.warning("cuda is not usable (%s); falling back to cpu/int8", exc)
-                self.load_error = exc
+                diagnostic = RuntimeError(str(exc))
+            if diagnostic is not None:
+                log.warning("cuda is not usable (%s); falling back to cpu/int8", diagnostic)
+                self.load_error = diagnostic
                 model = self._load_cpu_fallback()
                 wanted = "cpu"
         else:
@@ -271,8 +274,9 @@ class WhisperEngine:
                 or not _is_cuda_error(exc)
             ):
                 raise
-            self._fallback_to_cpu(exc)
-            return self._run(self._model, samples, initial_prompt)
+            diagnostic = RuntimeError(str(exc))
+        self._fallback_to_cpu(diagnostic)
+        return self._run(self._model, samples, initial_prompt)
 
 
 class WhisperDetector:
