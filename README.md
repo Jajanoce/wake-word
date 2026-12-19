@@ -586,6 +586,17 @@ verification failure. Verified models are untouched and mismatching local files
 are never overwritten. With no arguments the binary remains the host seam worker;
 an unknown subcommand/argument fails cleanly on stderr with stdout empty.
 
+For an existing installation, keep models in a fixed absolute folder outside the
+release directory and pass that same path to both `--models-dir` and the mod's
+`models_dir` setting in Modora. To update, use the host to inspect, approve and
+update the new package (`mod.json` + `wake-worker`); the models in that fixed
+folder stay in place and need not be downloaded again. Re-running `fetch-models`
+with the same `--models-dir` leaves already verified models untouched and
+downloads only new or missing files; a mismatching local file is never
+overwritten (remove it manually and retry). Do not use the release-local default
+`<dir of wake-worker>/.build-cache/wake/models` to keep models across versions:
+it lives inside that release directory.
+
 ## Wake engines
 
 `src/wake_worker/detectors/` holds the `Detector` seam and its implementations:

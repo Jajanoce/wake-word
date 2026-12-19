@@ -50,6 +50,23 @@ uv run python -m wake_worker.fetch_models whisper-small  # también: whisper-bas
 ```
 Configura `models_dir` con una ruta absoluta; el worker nunca descarga modelos.
 
+## Actualizar una instalación existente
+
+Para conservar los modelos entre versiones, guárdalos en una carpeta fija fuera de la carpeta de la
+release y usa la misma ruta absoluta en `--models-dir` y en el ajuste `models_dir` de Modora:
+```sh
+./wake-worker fetch-models whisper-small --models-dir /ruta/absoluta-fija/models
+```
+- Para actualizar, inspecciona, aprueba y actualiza el nuevo paquete desde Modora (`mod.json` +
+  `wake-worker`); los modelos de esa carpeta fija se conservan y no hace falta volver a descargarlos.
+  No edites a mano el almacén de paquetes del host.
+- Si vuelves a ejecutar `./wake-worker fetch-models <modelos> --models-dir /ruta/absoluta-fija/models`
+  sobre esa carpeta, los modelos ya verificados quedan intactos y solo se descargan los archivos nuevos
+  o faltantes. Un archivo local que no coincide no se sobrescribe: quítalo a mano y reintenta.
+- No uses el destino por defecto junto al ejecutable
+  (`<directorio de wake-worker>/.build-cache/wake/models`) para conservar los modelos entre versiones:
+  vive dentro de la carpeta de esa release.
+
 ## Publicar una release mediante tag
 El workflow `.github/workflows/release.yml` se dispara solo al subir un tag `v*`: en un runner `ubuntu-24.04`
 (Linux x86_64) fija `uv` 0.13.12 y Python 3.12.16, ejecuta `uv sync --frozen`, `pytest -q` y `build_release.py`,
