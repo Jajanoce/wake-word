@@ -1,7 +1,7 @@
 [project]
 name = "wake-worker"
 version = "0.1.0"
-description = "Standalone wake-word detector worker for Utsuwa (Linux), spoken to over a stdout pipe seam."
+description = "Wake-word and local voice-transcription worker for Modora (Linux), spoken to over a stdout pipe seam."
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "faster-whisper>=1.2.1",
