@@ -7,6 +7,8 @@ one detection per utterance — and re-arm for the next one.
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import pytest
 
@@ -18,7 +20,9 @@ from wake_worker.listener import VadListener
 from wake_worker.sources import BLOCK_SAMPLES, SAMPLE_RATE
 
 BLOCK = BLOCK_SAMPLES
-T0 = 1000.0
+# Same clock as time.perf_counter(), which the energy detector uses for latency:
+# a fixed 1000.0 made latency negative on machines with under ~1000 s of uptime.
+T0 = time.perf_counter()
 
 
 def blocks_for(count: int, samples: np.ndarray) -> np.ndarray:

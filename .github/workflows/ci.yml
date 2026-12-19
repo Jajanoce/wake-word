@@ -27,7 +27,8 @@ jobs:
       # skipped automatically, so a clean checkout is enough.
       - name: Install dependencies
         run: |
-          source env.sh
+          # env.sh points TMPDIR inside .build-cache, which a fresh checkout lacks.
+          source env.sh && mkdir -p "$TMPDIR"
           uv sync --frozen
 
       - name: Run tests
