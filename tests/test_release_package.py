@@ -6,7 +6,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / "src/wake_worker/package"
 RELEASE, REQUIREMENTS = PKG / "build_release.py", PKG / "release-build-requirements.txt"
-TEMPLATE, README, MOD_ID = PKG / "manifest.template.json", ROOT / "README.md", "utsuwa.wake"
+TEMPLATE, README, MOD_ID = PKG / "manifest.template.json", ROOT / "README.md", "modora.wake"
 MAGIC, COOKIE, TOC = b"MEI\014\013\012\013\016", struct.Struct("!8sIIII64s"), struct.Struct("!IIIIBc")
 spec = importlib.util.spec_from_file_location("build_release", RELEASE)
 release = importlib.util.module_from_spec(spec)

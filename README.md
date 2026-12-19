@@ -71,7 +71,7 @@ constant or field can drift silently.
 | §8 shutdown: `quit` → `status{stopped}` → exit 0 | conforms; grace and the signals are host-side |
 | §9 stderr: logs only; `WAKE_*` output is a Wake Word convention, not a seam requirement | conforms |
 | §10 host-side parameters (handshake timeout, `ping` cadence, grace, capture timeout) | not fixed by the spec; the worker owns `hello_timeout_s` and answers `ping` at once |
-| §11 manifest v2 | the developer package (`src/wake_worker/package/`) carries the manifest with id `utsuwa.wake` = `ready.mod_id`, one `linux` platform row and the digest of its entry |
+| §11 manifest v2 | the developer package (`src/wake_worker/package/`) carries the manifest with id `modora.wake` = `ready.mod_id`, one `linux` platform row and the digest of its entry |
 | §12 and Appendix A: the 17 golden vectors | reproduced byte for byte, including the `ready`/`pong`/`lease_released` frames the worker emits |
 
 The seam carries **no settings**: the host writes `launch-settings.json` into the
@@ -156,7 +156,7 @@ The host writes one JSON document into the package data directory, which is the
 worker's cwd, before every launch:
 
 ```json
-{"schemaVersion": 1, "modId": "utsuwa.wake", "values": {"phrase": "Makise"}}
+{"schemaVersion": 1, "modId": "modora.wake", "values": {"phrase": "Makise"}}
 ```
 
 The worker reads exactly `<cwd>/launch-settings.json` -- a relative path, no
@@ -164,7 +164,7 @@ other location, no search upwards, and **no hot reload** (a change needs a
 restart). The host's own `settings.json` in the same directory is host-internal
 and is never read or written by the worker. The envelope is strict: only
 `schemaVersion`, `modId` and `values`, with `schemaVersion` exactly `1` and
-`modId` exactly `utsuwa.wake`. Every `values` key is optional inside a valid
+`modId` exactly `modora.wake`. Every `values` key is optional inside a valid
 file:
 
 | key | type | default | meaning |
@@ -402,7 +402,7 @@ source env.sh
 uv run python src/wake_worker/package/build_dev_package.py
 ```
 
-It writes `<repo>/.build-cache/wake/package/utsuwa.wake/{manifest.json,run.sh}`
+It writes `<repo>/.build-cache/wake/package/modora.wake/{manifest.json,run.sh}`
 (or under `$WAKE_CACHE_ROOT/package`) and prints the package directory and its
 platform digest row, then `manifest:` (the exact file to import in step 4),
 `entry:`, `digest:` and a closing `note:` reminding you to re-import after a
@@ -415,7 +415,7 @@ rebuild.
 2. Settings, Mods: choose **Import package**. The field is **Package path** and
    takes the local path of the JSON file `manifest.json` -- a file path, not a
    directory or an archive; its parent directory is the package root.
-3. **Inspect package** shows the id `utsuwa.wake`, the version, the capabilities
+3. **Inspect package** shows the id `modora.wake`, the version, the capabilities
    and the digest, and re-verifies the digest of `run.sh`. **Approve and
    install** installs it.
 
@@ -443,7 +443,7 @@ yet** (owner check P-A12).
 
 The host copies **only** `mod.json` (the manifest) and the entry `run.sh` into
 its private package store,
-`<app data>/mods/v1/packages/utsuwa.wake/<version>/` (directories `0700`, entry
+`<app data>/mods/v1/packages/modora.wake/<version>/` (directories `0700`, entry
 `0700`). The interpreter, this repository's `src/` and the `.venv` stay where
 they are, and the digest covers only `run.sh`. This repository and its `.venv`
 must therefore stay at their current paths while the mod is installed; the
@@ -453,7 +453,7 @@ the digest -- import the new `manifest.json` again; the UI offers it as an
 update.
 
 The worker's working directory is the host's private data directory,
-`<app data>/mods/v1/data/utsuwa.wake/`, where the host writes
+`<app data>/mods/v1/data/modora.wake/`, where the host writes
 `launch-settings.json` before every start. There is no hot reload: after
 changing a setting, Stop and Start. `<app data>` is the Utsuwa application data
 directory of the build you run (for the `core/develop` build the identifier is
@@ -504,12 +504,12 @@ source env.sh
 uv run python src/wake_worker/package/build_dev_package.py
 ```
 
-It writes `<repo>/.build-cache/wake/package/utsuwa.wake/` and refuses any output
+It writes `<repo>/.build-cache/wake/package/modora.wake/` and refuses any output
 root outside a `.build-cache` directory. The package holds exactly two files:
 
 | file | content |
 | --- | --- |
-| `manifest.json` | the frozen manifest v2 (`schemaVersion` 2, `kind: "process"`, id `utsuwa.wake`, `hostApi` 1.0.0, `entry` `run.sh`, one `linux` `platforms` row for this machine's arch with the SHA-256 of the entry file as `digest`, the three capabilities, and the seven settings shapes of the table above; `engine` offers only `whisper`/`kws`) |
+| `manifest.json` | the frozen manifest v2 (`schemaVersion` 2, `kind: "process"`, id `modora.wake`, `hostApi` 1.0.0, `entry` `run.sh`, one `linux` `platforms` row for this machine's arch with the SHA-256 of the entry file as `digest`, the three capabilities, and the seven settings shapes of the table above; `engine` offers only `whisper`/`kws`) |
 | `run.sh` | the entry: `#!/bin/sh` then `PYTHONPATH='<abs src>' exec '<abs python>' -P -m wake_worker` |
 
 `manifest.template.json` is the source manifest with an all-zero placeholder
@@ -532,14 +532,14 @@ The build is **atomic and never follows a link**. Both files are written as
 fresh regular files in a staging directory under the output root (inside
 `.build-cache/wake/package/`), re-read and re-hashed there, and only then is the
 finished directory renamed into place: an existing package is renamed aside
-first, the staging directory becomes `utsuwa.wake/`, and only then is the old
+first, the staging directory becomes `modora.wake/`, and only then is the old
 directory deleted. An interruption at any point therefore leaves the previous
 complete package or no package at all -- never a directory whose manifest digest
 does not match its entry, and after a successful build the package holds exactly
 the two files. A previous package is rebuilt only when it is exactly those two
 regular files: any other entry (a developer's notes, a subdirectory, a symlink --
 including one at `run.sh` or `manifest.json`) is refused with a clear error and
-exit `1`, and the existing directory is left untouched; a symlinked `utsuwa.wake`
+exit `1`, and the existing directory is left untouched; a symlinked `modora.wake`
 directory is refused the same way.
 
 The entry runs Python with `-P` (safe path, python >= 3.11), so the package data
@@ -564,7 +564,7 @@ isolated CPU-only venv from `uv.lock` (no GPU extra) and pinned
 `SOURCE_DATE_EPOCH`/`PYTHONHASHSEED`:
 `source env.sh && uv run python src/wake_worker/package/build_release.py`.
 
-It writes only `.build-cache/wake/release/utsuwa.wake/`: `mod.json` (shared
+It writes only `.build-cache/wake/release/modora.wake/`: `mod.json` (shared
 `manifest.template.json` except `entry: "wake-worker"` and one linux/x86_64
 `platforms` row with the binary SHA-256) and one regular `wake-worker` (no
 symlinks). It rejects non-Linux hosts, over 256 MiB, models, CUDA/NVIDIA and

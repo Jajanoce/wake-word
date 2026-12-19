@@ -32,7 +32,7 @@ SRC_DIR: Final = Path(wake_worker.__file__).resolve().parents[1]
 TIMEOUT: Final = 15.0
 TOKEN: Final = "0123456789abcdef0123456789abcdef"
 """The seam token shape: 128 bits as 32 lowercase hex characters."""
-MOD_ID: Final = "utsuwa.wake"
+MOD_ID: Final = "modora.wake"
 """The manifest v2 id the worker reports in `ready`."""
 
 

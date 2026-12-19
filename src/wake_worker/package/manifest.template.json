@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "kind": "process",
-  "id": "utsuwa.wake",
+  "id": "modora.wake",
   "version": "0.1.0",
   "hostApi": {"min": "1.0.0", "max": "1.0.0"},
   "entry": "run.sh",

@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse, gzip, hashlib, json, os, re, shutil, sys, tarfile, tempfile, tomllib
 from collections.abc import Sequence
 from pathlib import Path
-MOD_ID, MANIFEST, ENTRY, SUMS_NAME, ARCHIVE_ROOT = "utsuwa.wake", "mod.json", "wake-worker", "SHA256SUMS", "utsuwa.wake"
+MOD_ID, MANIFEST, ENTRY, SUMS_NAME, ARCHIVE_ROOT = "modora.wake", "mod.json", "wake-worker", "SHA256SUMS", "modora.wake"
 DIGEST_RE, SEMVER_RE, TAG_RE = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^\d+\.\d+\.\d+$"), re.compile(r"^v(\d+\.\d+\.\d+)$")
 EXPECTED_MEMBERS = {ARCHIVE_ROOT: (tarfile.DIRTYPE, 0o700),
                     f"{ARCHIVE_ROOT}/{MANIFEST}": (tarfile.REGTYPE, 0o600),

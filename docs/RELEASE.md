@@ -11,16 +11,16 @@ La versión estable es `0.1.0`: debe coincidir en `pyproject.toml`, el manifiest
 source env.sh
 uv run python src/wake_worker/package/build_release.py
 ```
-El builder escribe `.build-cache/wake/release/utsuwa.wake/` (`mod.json` y el binario ejecutable `wake-worker`)
+El builder escribe `.build-cache/wake/release/modora.wake/` (`mod.json` y el binario ejecutable `wake-worker`)
 y valida tamaño ≤ 256 MiB, SHA-256, ausencia de modelos/CUDA/bibliotecas del host, glibc y smoke test.
 `mod.json` declara en `platforms[0].digest` el SHA-256 exacto de `wake-worker`.
 
 ## Importar en Modora
-La release entrega un `.tar.gz` de transporte (`utsuwa.wake-<versión>-linux-x86_64.tar.gz` con
-`utsuwa.wake/mod.json` y `wake-worker`) y `SHA256SUMS`. **Extráelo antes de importar**:
+La release entrega un `.tar.gz` de transporte (`modora.wake-<versión>-linux-x86_64.tar.gz` con
+`modora.wake/mod.json` y `wake-worker`) y `SHA256SUMS`. **Extráelo antes de importar**:
 1. Descarga ambos y verifica con `sha256sum --check --strict SHA256SUMS`.
-2. Extrae con `tar -xzf utsuwa.wake-0.1.0-linux-x86_64.tar.gz`.
-3. En Modora elige como paquete local `utsuwa.wake/mod.json`, junto a `wake-worker`; el host exige
+2. Extrae con `tar -xzf modora.wake-0.1.0-linux-x86_64.tar.gz`.
+3. En Modora elige como paquete local `modora.wake/mod.json`, junto a `wake-worker`; el host exige
    un `mod.json` local, no el comprimido, y verifica el `digest` contra `wake-worker`.
 
 ## Modelos

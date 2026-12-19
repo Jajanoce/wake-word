@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest, yaml
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT, WORKFLOW = ROOT / "src/wake_worker/package/release_assets.py", ROOT / ".github/workflows/release.yml"
-TEMPLATE, README, RELEASE_DOC, MOD_ID, ARCHIVE = ROOT / "src/wake_worker/package/manifest.template.json", ROOT / "README.md", ROOT / "docs/RELEASE.md", "utsuwa.wake", "utsuwa.wake-0.1.0-linux-x86_64.tar.gz"
+TEMPLATE, README, RELEASE_DOC, MOD_ID, ARCHIVE = ROOT / "src/wake_worker/package/manifest.template.json", ROOT / "README.md", ROOT / "docs/RELEASE.md", "modora.wake", "modora.wake-0.1.0-linux-x86_64.tar.gz"
 class Yaml12Loader(yaml.SafeLoader): pass
 Yaml12Loader.yaml_implicit_resolvers = {k: [(t, r) for t, r in v if t != "tag:yaml.org,2002:bool"] for k, v in yaml.SafeLoader.yaml_implicit_resolvers.items()}
 Yaml12Loader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF"))
@@ -130,6 +130,8 @@ def test_workflow_triggers_on_version_tags_and_publishes_only_a_draft():
         assert token in publish_text, token
     assert all(token not in publish_text for token in ("git tag", "git push", "pytest", "build_release.py"))
     assert set(re.findall(r"secrets\.([A-Za-z0-9_]+)", WORKFLOW.read_text(encoding="utf-8"))) == {"GITHUB_TOKEN"}
+    assert '--package "$WAKE_CACHE_ROOT/release/modora.wake"' in build_text
+    assert 'archive="modora.wake-${TAG_NAME#v}-linux-x86_64.tar.gz"' in publish_text
 def test_workflow_tag_check_accepts_triggering_tag_among_same_commit_tags(tmp_path):
     script = next(step["run"] for step in workflow_document()["jobs"]["build"]["steps"]
                   if "refs/tags/${TAG_NAME}^{commit}" in step.get("run", ""))
@@ -146,8 +148,10 @@ def test_workflow_tag_check_accepts_triggering_tag_among_same_commit_tags(tmp_pa
 def test_release_docs_are_spanish_and_version_is_stable():
     readme, doc = README.read_text(encoding="utf-8"), RELEASE_DOC.read_text(encoding="utf-8")
     assert "docs/RELEASE.md" in readme and "[RELEASE.md](docs/RELEASE.md)" in readme and "## " in doc
+    assert "modora.wake" in readme
     for token in ("build_release.py", "Modora", "mod.json", "wake-worker", "SHA256SUMS", "Linux x86_64", "glibc", "2.28",
-                  "fetch_models", "no van en el paquete", "tag", "v*", "borrador"):
+                  "fetch_models", "no van en el paquete", "tag", "v*", "borrador", "modora.wake",
+                  "modora.wake-0.1.0-linux-x86_64.tar.gz", "modora.wake/mod.json"):
         assert token in doc, token
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["version"] == json.loads(TEMPLATE.read_text(encoding="utf-8"))["version"] == "0.1.0"

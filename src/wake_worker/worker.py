@@ -103,7 +103,7 @@ _WORD: Final = re.compile(r"\w", re.UNICODE)
 class WorkerConfig:
     """Settings the worker needs; the phrase comes from the mod's own settings."""
 
-    mod_id: str = "utsuwa.wake"
+    mod_id: str = "modora.wake"
     """The manifest v2 `id` reported in `ready`; a valid v1 id (two or more labels)."""
     phrase: str = "Makise"
     """S6: configurable wake phrase. Carried for the engines; the energy engine

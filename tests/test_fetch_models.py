@@ -215,7 +215,7 @@ def test_the_fetch_destination_ignores_a_launch_settings_file(tmp_path, monkeypa
     """The CLI is a standalone launch: host settings never redirect a fetch."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "launch-settings.json").write_text(
-        '{"schemaVersion": 1, "modId": "utsuwa.wake", '
+        '{"schemaVersion": 1, "modId": "modora.wake", '
         '"values": {"models_dir": "data-models"}}',
         encoding="utf-8",
     )

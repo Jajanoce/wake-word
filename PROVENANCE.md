@@ -178,7 +178,7 @@ repository is an owner decision that is still pending.
 
 - Local repository only: no remote, no push, no fetch, nothing published.
 - No tags: the owner decided that release tags are not created yet.
-- The manifest keeps its id `utsuwa.wake` and its existing versions; nothing in
+- The manifest keeps its id `modora.wake` and its existing versions; nothing in
   `src/wake_worker/package/manifest.template.json` was changed by the added
   commits.
 - Creating this repository is **not** functional validation of the mod. The

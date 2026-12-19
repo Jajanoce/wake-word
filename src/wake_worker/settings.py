@@ -5,7 +5,7 @@ worker's cwd, before every launch (supervisor decision, ODD T8a; the file name
 was corrected to `launch-settings.json` by the host coordinator's contract
 update, ODD T9):
 
-    {"schemaVersion": 1, "modId": "utsuwa.wake", "values": {...}}
+    {"schemaVersion": 1, "modId": "modora.wake", "values": {...}}
 
 `load_settings` reads exactly `<cwd>/launch-settings.json` -- no other location,
 no search upwards, no hot reload -- and returns validated `EngineSettings`. The
@@ -62,7 +62,7 @@ SETTINGS_NAME: Final = "launch-settings.json"
 MODELS_DIR_DEFAULT: Final = models.DEFAULT_MODELS_DIRNAME
 """The `models_dir` default in a valid file (relative to the cwd); "" means it."""
 SCHEMA_VERSION: Final = 1
-MOD_ID: Final = "utsuwa.wake"
+MOD_ID: Final = "modora.wake"
 """The manifest v2 `id`; a settings file for another mod is not ours."""
 PHRASE_MAX_CHARS: Final = 64
 ADVERTISED_ENGINES: Final = ("whisper", "kws")

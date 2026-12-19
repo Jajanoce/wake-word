@@ -10,7 +10,7 @@ PACKAGE_SOURCE, PROJECT_ROOT = HERE.parent, HERE.parents[3]
 TEMPLATE, SPEC, REQUIREMENTS = (PACKAGE_SOURCE / "manifest.template.json",
     PACKAGE_SOURCE / "wake_worker.spec", PACKAGE_SOURCE / "release-build-requirements.txt")
 CACHE_DIR_NAME = ".build-cache"
-MOD_ID, MAIN_MANIFEST, ARTIFACT = "utsuwa.wake", "mod.json", "wake-worker"
+MOD_ID, MAIN_MANIFEST, ARTIFACT = "modora.wake", "mod.json", "wake-worker"
 MAX_BYTES, SOURCE_DATE_EPOCH, ARCH = 256 * 1024 * 1024, "1797567350", "x86_64"
 MAX_GLIBC = (2, 28)
 ARCHIVE_MAGIC = b"MEI\014\013\012\013\016"

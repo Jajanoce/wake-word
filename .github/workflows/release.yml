@@ -42,7 +42,7 @@ jobs:
           head_commit="$(git rev-parse --verify HEAD)"
           test -n "$tag_commit" && test "$tag_commit" = "$head_commit"
           uv run --frozen --python "$PYTHON_VERSION" python src/wake_worker/package/release_assets.py prepare \
-            --package "$WAKE_CACHE_ROOT/release/utsuwa.wake" \
+            --package "$WAKE_CACHE_ROOT/release/modora.wake" \
             --pyproject pyproject.toml \
             --tag "$TAG_NAME" \
             --out release-assets
@@ -72,7 +72,7 @@ jobs:
         run: |
           cd release-assets
           sha256sum --check --strict SHA256SUMS
-          archive="utsuwa.wake-${TAG_NAME#v}-linux-x86_64.tar.gz"
+          archive="modora.wake-${TAG_NAME#v}-linux-x86_64.tar.gz"
           test -f "$archive" && test -f SHA256SUMS
           gh release create "$TAG_NAME" "$archive" SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \

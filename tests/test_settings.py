@@ -35,53 +35,53 @@ VALID_VALUES = {
 }
 VALID_DOCUMENT = {
     "schemaVersion": 1,
-    "modId": "utsuwa.wake",
+    "modId": "modora.wake",
     "values": VALID_VALUES,
 }
 
 INVALID_FILES = [
     ("unknown top-level key",
-     '{"schemaVersion":1,"modId":"utsuwa.wake","values":{},"extra":1}'),
+     '{"schemaVersion":1,"modId":"modora.wake","values":{},"extra":1}'),
     ("unknown values key",
-     '{"schemaVersion":1,"modId":"utsuwa.wake","values":{"voice":"x"}}'),
+     '{"schemaVersion":1,"modId":"modora.wake","values":{"voice":"x"}}'),
     ("missing values",
-     '{"schemaVersion":1,"modId":"utsuwa.wake"}'),
+     '{"schemaVersion":1,"modId":"modora.wake"}'),
     ("values is not an object",
-     '{"schemaVersion":1,"modId":"utsuwa.wake","values":[]}'),
+     '{"schemaVersion":1,"modId":"modora.wake","values":[]}'),
     ("wrong schema version",
-     '{"schemaVersion":2,"modId":"utsuwa.wake","values":{}}'),
+     '{"schemaVersion":2,"modId":"modora.wake","values":{}}'),
     ("string schema version",
-     '{"schemaVersion":"1","modId":"utsuwa.wake","values":{}}'),
+     '{"schemaVersion":"1","modId":"modora.wake","values":{}}'),
     ("boolean schema version",
-     '{"schemaVersion":true,"modId":"utsuwa.wake","values":{}}'),
+     '{"schemaVersion":true,"modId":"modora.wake","values":{}}'),
     ("wrong mod id",
-     '{"schemaVersion":1,"modId":"utsuwa.other","values":{}}'),
+     '{"schemaVersion":1,"modId":"modora.other","values":{}}'),
     ("phrase is not a string",
-     '{"schemaVersion":1,"modId":"utsuwa.wake","values":{"phrase":3}}'),
+     '{"schemaVersion":1,"modId":"modora.wake","values":{"phrase":3}}'),
     ("phrase is too long",
-     '{"schemaVersion":1,"modId":"utsuwa.wake","values":{"phrase":"%s"}}' % ("a" * 65)),
+     '{"schemaVersion":1,"modId":"modora.wake","values":{"phrase":"%s"}}' % ("a" * 65)),
     ("engine is unknown",
-     '{"schemaVersion":1,"modId":"utsuwa.wake","values":{"engine":"stub"}}'),
+     '{"schemaVersion":1,"modId":"modora.wake","values":{"engine":"stub"}}'),
     ("whisper model is unknown",
-     '{"schemaVersion":1,"modId":"utsuwa.wake","values":{"whisper_model":"medium"}}'),
+     '{"schemaVersion":1,"modId":"modora.wake","values":{"whisper_model":"medium"}}'),
     ("device is unknown",
-     '{"schemaVersion":1,"modId":"utsuwa.wake","values":{"device":"tpu"}}'),
+     '{"schemaVersion":1,"modId":"modora.wake","values":{"device":"tpu"}}'),
     ("handoff is not a boolean",
-     '{"schemaVersion":1,"modId":"utsuwa.wake","values":{"handoff":"on"}}'),
+     '{"schemaVersion":1,"modId":"modora.wake","values":{"handoff":"on"}}'),
     ("dev wav path is not a string",
-     '{"schemaVersion":1,"modId":"utsuwa.wake","values":{"dev_wav_path":3}}'),
+     '{"schemaVersion":1,"modId":"modora.wake","values":{"dev_wav_path":3}}'),
     ("models dir is not a string",
-     '{"schemaVersion":1,"modId":"utsuwa.wake","values":{"models_dir":null}}'),
+     '{"schemaVersion":1,"modId":"modora.wake","values":{"models_dir":null}}'),
     ("a setting is an object",
-     '{"schemaVersion":1,"modId":"utsuwa.wake","values":{"phrase":{"value":"Makise"}}}'),
+     '{"schemaVersion":1,"modId":"modora.wake","values":{"phrase":{"value":"Makise"}}}'),
     ("duplicate top-level key",
-     '{"schemaVersion":1,"schemaVersion":1,"modId":"utsuwa.wake","values":{}}'),
+     '{"schemaVersion":1,"schemaVersion":1,"modId":"modora.wake","values":{}}'),
     ("duplicate values key",
-     '{"schemaVersion":1,"modId":"utsuwa.wake","values":{"phrase":"a","phrase":"b"}}'),
+     '{"schemaVersion":1,"modId":"modora.wake","values":{"phrase":"a","phrase":"b"}}'),
     ("non-finite value",
-     '{"schemaVersion":1,"modId":"utsuwa.wake","values":{"handoff":NaN}}'),
+     '{"schemaVersion":1,"modId":"modora.wake","values":{"handoff":NaN}}'),
     ("infinite schema version",
-     '{"schemaVersion":1e999,"modId":"utsuwa.wake","values":{}}'),
+     '{"schemaVersion":1e999,"modId":"modora.wake","values":{}}'),
     ("malformed json", '{"schemaVersion":1,'),
     ("a json array", "[]"),
 ]
@@ -174,7 +174,7 @@ def write_decoy(directory: Path) -> tuple[Path, bytes]:
         json.dumps(
             {
                 "schemaVersion": 1,
-                "modId": "utsuwa.wake",
+                "modId": "modora.wake",
                 "values": {"engine": "kws", "phrase": "decoy"},
             }
         ),
@@ -198,7 +198,7 @@ def test_a_decoy_settings_json_is_never_read_or_written(tmp_path):
 def test_a_valid_launch_settings_json_wins_over_a_decoy_settings_json(tmp_path):
     write_settings(
         tmp_path,
-        {"schemaVersion": 1, "modId": "utsuwa.wake", "values": {"engine": "whisper"}},
+        {"schemaVersion": 1, "modId": "modora.wake", "values": {"engine": "whisper"}},
     )
     decoy, before = write_decoy(tmp_path)
 
@@ -245,7 +245,7 @@ def test_a_valid_file_shields_a_bad_environment_value(tmp_path):
 def test_energy_is_accepted_by_the_loader_but_never_advertised(tmp_path):
     write_settings(
         tmp_path,
-        {"schemaVersion": 1, "modId": "utsuwa.wake", "values": {"engine": "energy"}},
+        {"schemaVersion": 1, "modId": "modora.wake", "values": {"engine": "energy"}},
     )
 
     assert load_settings(tmp_path, environ={}).engine == "energy"
@@ -257,7 +257,7 @@ def test_energy_is_accepted_by_the_loader_but_never_advertised(tmp_path):
 def test_the_phrase_is_trimmed(tmp_path):
     write_settings(
         tmp_path,
-        {"schemaVersion": 1, "modId": "utsuwa.wake", "values": {"phrase": "  Makise "}},
+        {"schemaVersion": 1, "modId": "modora.wake", "values": {"phrase": "  Makise "}},
     )
 
     assert load_settings(tmp_path, environ={}).phrase == "Makise"
@@ -273,7 +273,7 @@ def test_an_empty_phrase_keeps_every_other_value_and_uses_the_default(
         tmp_path,
         {
             "schemaVersion": 1,
-            "modId": "utsuwa.wake",
+            "modId": "modora.wake",
             "values": {
                 "phrase": phrase,
                 "models_dir": "shared/models",
@@ -338,7 +338,7 @@ def test_an_invalid_file_reports_the_defaults_as_the_source(tmp_path):
 def test_a_missing_key_uses_its_default(tmp_path):
     write_settings(
         tmp_path,
-        {"schemaVersion": 1, "modId": "utsuwa.wake", "values": {"device": "cpu"}},
+        {"schemaVersion": 1, "modId": "modora.wake", "values": {"device": "cpu"}},
     )
 
     settings = load_settings(tmp_path, environ={"WAKE_PHRASE": "otra"})
@@ -355,7 +355,7 @@ def test_the_models_dir_default_is_models(tmp_path, values):
     # resolve to <cwd>/models in host mode (models.resolve_root).
     write_settings(
         tmp_path,
-        {"schemaVersion": 1, "modId": "utsuwa.wake", "values": values},
+        {"schemaVersion": 1, "modId": "modora.wake", "values": values},
     )
 
     settings = load_settings(tmp_path, environ={})
@@ -371,13 +371,13 @@ def test_the_loader_reads_the_file_fresh_on_every_call(tmp_path):
     # a restart. Nothing is cached between calls, and nothing watches the file.
     write_settings(
         tmp_path,
-        {"schemaVersion": 1, "modId": "utsuwa.wake", "values": {"engine": "kws"}},
+        {"schemaVersion": 1, "modId": "modora.wake", "values": {"engine": "kws"}},
     )
     assert load_settings(tmp_path, environ={}).engine == "kws"
 
     write_settings(
         tmp_path,
-        {"schemaVersion": 1, "modId": "utsuwa.wake", "values": {"engine": "whisper"}},
+        {"schemaVersion": 1, "modId": "modora.wake", "values": {"engine": "whisper"}},
     )
     assert load_settings(tmp_path, environ={}).engine == "whisper"
 
