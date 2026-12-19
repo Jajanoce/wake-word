@@ -1,4 +1,4 @@
-# Modora Wake Word (`modora.wake`)
+# Wake Word (`modora.wake`)
 
 Wake Word is the wake-word and local voice-transcription mod for **Modora** on
 Linux (x86_64). Once installed and started, it listens to the microphone and,
