@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Ideas and questions (Discussions)
+    url: https://github.com/Jajanoce/wake-word/discussions
+    about: Share ideas, ask questions, or talk through suggestions with the community.
+  - name: Modora issues
+    url: https://github.com/Jajanoce/modora/issues
+    about: Report bugs or suggest improvements for the Modora desktop app itself.

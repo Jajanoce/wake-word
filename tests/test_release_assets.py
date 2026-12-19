@@ -145,12 +145,12 @@ def test_workflow_tag_check_accepts_triggering_tag_among_same_commit_tags(tmp_pa
     def run(tag, head, tag_sha="same-sha"):
         return subprocess.run(["bash", "-c", check], capture_output=True, text=True, check=False, env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "TAG_NAME": tag, "TAG_SHA": tag_sha, "HEAD_SHA": head}).returncode
     assert (run("v0.1.0", "same-sha"), run("v0.1.0", "other-sha", "different-sha"), run("v0.1.0;echo nope", "same-sha")) == (0, 1, 1)
-def test_release_docs_are_spanish_and_version_is_stable():
+def test_release_docs_are_english_and_version_is_stable():
     readme, doc = README.read_text(encoding="utf-8"), RELEASE_DOC.read_text(encoding="utf-8")
     assert "docs/RELEASE.md" in readme and "[RELEASE.md](docs/RELEASE.md)" in readme and "## " in doc
     assert "modora.wake" in readme
     for token in ("build_release.py", "Modora", "mod.json", "wake-worker", "SHA256SUMS", "Linux x86_64", "glibc", "2.28",
-                  "fetch_models", "no van en el paquete", "tag", "v*", "borrador", "modora.wake",
+                  "fetch_models", "not included in the package", "tag", "v*", "**draft**", "modora.wake",
                   "modora.wake-0.1.0-linux-x86_64.tar.gz", "modora.wake/mod.json"):
         assert token in doc, token
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))

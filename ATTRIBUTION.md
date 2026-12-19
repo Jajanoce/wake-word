@@ -5,13 +5,13 @@
 `wake_worker` is part of the owner's project and is licensed **AGPL-3.0-or-later**,
 the same license as the rest of the repository (`core/README.md` names
 `GNU AGPL-3.0-or-later`; the license text is `core/LICENSE`) and as the legacy lab
-this code comes from (`/mnt/Datos-2TB/AI/Tools/utsuwa-wake-v2/LICENSE`, AGPL-3.0).
+this code comes from (the owner's legacy project `utsuwa-wake-v2`, `LICENSE`, AGPL-3.0).
 Every module copied from the legacy tree carries a header naming its origin file
 and that license.
 
 ## Code copied from the owner's legacy project
 
-Code reused from `/mnt/Datos-2TB/AI/Tools/utsuwa-wake-v2/` (the owner's project,
+Code reused from the owner's legacy project `utsuwa-wake-v2` (the owner's project,
 AGPL-3.0, with no per-file license headers). That checkout is read-only: nothing of
 it is modified or executed there. T1 and T2 copied no legacy code; T3 vendored the
 reusable core and T4 the KWS manifest/engine below.
