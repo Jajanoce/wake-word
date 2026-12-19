@@ -540,6 +540,8 @@ interpreter, a zipapp or a compiled bundle) is still the open owner decision
 
 ## Release package (Linux x86_64)
 
+Guía en español: [RELEASE.md](docs/RELEASE.md).
+
 `src/wake_worker/package/build_release.py` builds the reproducible package in an
 isolated CPU-only venv from `uv.lock` (no GPU extra) and pinned
 `release-build-requirements.txt` (PyInstaller 6.22.3 and hooks), with fixed
