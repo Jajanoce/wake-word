@@ -1,10 +1,14 @@
 """Reproducible onefile spec for the wake-worker release binary (Linux x86_64)."""
-import importlib.util, json, os, pathlib, re
+import importlib.util, json, os, pathlib, re, sysconfig
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 ROOT = pathlib.Path(os.environ["WAKE_RELEASE_ROOT"])
 ENTRY = pathlib.Path(os.environ["WAKE_RELEASE_ENTRY"])
 NAME = os.environ.get("WAKE_RELEASE_NAME", "wake-worker")
 PROVENANCE = pathlib.Path(os.environ["WAKE_RELEASE_PROVENANCE"])
+PYTHON_LIBDIR, PYTHON_LIBNAME = sysconfig.get_config_var("LIBDIR"), sysconfig.get_config_var("INSTSONAME")
+if not PYTHON_LIBDIR or not PYTHON_LIBNAME:
+    raise SystemExit("[wake-release-spec] cannot identify selected interpreter libpython")
+PYTHON_LIB = (pathlib.Path(PYTHON_LIBDIR) / PYTHON_LIBNAME).resolve()
 datas = collect_data_files("faster_whisper", includes=["assets/*.onnx"])
 datas += collect_data_files("sentencepiece", includes=["package_data/*.bin"])
 binaries = collect_dynamic_libs("sherpa_onnx") + collect_dynamic_libs("onnxruntime")
@@ -34,9 +38,11 @@ a.datas = [entry for entry in a.datas if not entry[0].endswith(".dist-info/RECOR
 removed_portaudio = before_bin - len(a.binaries)
 def host_system_library(source_path):
     path = pathlib.Path(source_path)
-    return path.is_absolute() and str(path).startswith(("/usr/lib/", "/usr/lib64/", "/lib/", "/lib64/"))
+    return path.is_absolute() and path.resolve() != PYTHON_LIB and str(path).startswith(("/usr/lib/", "/usr/lib64/", "/lib/", "/lib64/"))
 removed_host_system = sorted(entry[0] for entry in a.binaries if host_system_library(entry[1]))
 a.binaries = [entry for entry in a.binaries if not host_system_library(entry[1])]
+if not any(pathlib.Path(e[1]).is_absolute() and pathlib.Path(e[1]).resolve() == PYTHON_LIB for e in a.binaries):
+    raise SystemExit(f"[wake-release-spec] required interpreter libpython missing: {PYTHON_LIB}")
 print(f"[wake-release-spec] removed {removed_portaudio} PortAudio and "
       f"{len(removed_host_system)} host system libraries: {removed_host_system}")
 cuda_re = re.compile(r"(^|/)(lib)?(cublas|cublaslt|cudart|cudnn|cufft|cusparse|curand|cusolver|nvrtc|nccl|nvjitlink|nvidia)[^/]*\.so", re.IGNORECASE)

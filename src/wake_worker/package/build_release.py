@@ -12,6 +12,7 @@ TEMPLATE, SPEC, REQUIREMENTS = (PACKAGE_SOURCE / "manifest.template.json",
 CACHE_DIR_NAME = ".build-cache"
 MOD_ID, MAIN_MANIFEST, ARTIFACT = "utsuwa.wake", "mod.json", "wake-worker"
 MAX_BYTES, SOURCE_DATE_EPOCH, ARCH = 256 * 1024 * 1024, "1797567350", "x86_64"
+MAX_GLIBC = (2, 28)
 ARCHIVE_MAGIC = b"MEI\014\013\012\013\016"
 COOKIE, TOC_ENTRY = struct.Struct("!8sIIII64s"), struct.Struct("!IIIIBc")
 CUDA_RE = re.compile(r"(^|/)(lib)?(cublas|cublaslt|cudart|cudnn|cufft|cusparse|curand|cusolver|nvrtc|nccl|nvjitlink|nvidia)[^/]*\.so", re.IGNORECASE)
@@ -84,6 +85,7 @@ def verify_artifact(artifact: Path, provenance: Path) -> tuple[int, str]:
              or header[5] != 1 or struct.unpack_from("<H", header, 18)[0] != 62,
              "artifact is not a little-endian ELF64 x86_64 executable")
     names = _read_inventory(artifact)
+    _fail_if(not any(n.startswith("libpython") and ".so" in n for n in names), "required interpreter libpython missing from archive")
     checks = (
         ("forbidden CUDA/NVIDIA payload in archive", lambda n: CUDA_RE.search(n) or "nvidia/" in n.lower()
          or n.lower().startswith("nvidia") or "/nvidia-" in n.lower()),
@@ -108,11 +110,30 @@ def verify_artifact(artifact: Path, provenance: Path) -> tuple[int, str]:
             source = row.get("source") if isinstance(row, dict) else None
             _fail_if(not isinstance(source, str) or not source, f"invalid build provenance row: {row!r}")
             name = Path(source).name
-            _fail_if(source.startswith(HOST_LIB_ROOTS) or name in HOST_SYSTEM_LIBS or PORTAUDIO_RE.search(name),
-                     f"host system library source in provenance: {source}")
+            is_python = name.startswith(f"libpython{sys.version_info.major}.{sys.version_info.minor}.so")
+            _fail_if((source.startswith(HOST_LIB_ROOTS) and not is_python) or name in HOST_SYSTEM_LIBS
+                     or PORTAUDIO_RE.search(name), f"host system library source in provenance: {source}")
     with artifact.open("rb") as handle:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
     return size, digest
+def _glibc_ok(elf: Path, readelf: str) -> None:
+    run = subprocess.run([readelf, "--version-info", "--wide", str(elf)], capture_output=True, text=True,
+                         env={"LC_ALL": "C"}, check=False)
+    block = re.search(r"Version needs section(.*?)(?=Version (?:definition|symbols) section|\Z)", run.stdout, re.S)
+    versions = [tuple(map(int, v.split("."))) for v in re.findall(r"Name:\s+GLIBC_([0-9]+(?:\.[0-9]+)*)", block.group(1))] if block else []
+    _fail_if(run.returncode != 0 or not versions, f"unknown glibc analysis for {elf}: {run.stderr.strip()}")
+    _fail_if(max(versions) > MAX_GLIBC, f"glibc requirement > 2.28 in {elf}: {max(versions)}")
+def _verify_glibc(artifact: Path, provenance: Path, readelf: str) -> None:
+    document = json.loads(provenance.read_text(encoding="utf-8"))
+    targets = [artifact]
+    for row in document.get("binaries", []):
+        path = Path(row.get("source", "")) if isinstance(row, dict) else None
+        if path is not None and path.is_absolute() and path.is_file():
+            with path.open("rb") as handle:
+                if handle.read(4) == b"\x7fELF":
+                    targets.append(path)
+    for target in targets:
+        _glibc_ok(target, readelf)
 def build_manifest(digest: str) -> dict:
     manifest = json.loads(TEMPLATE.read_text(encoding="utf-8"))
     manifest["entry"] = ARTIFACT
@@ -168,6 +189,8 @@ def _build_and_package(out_root: str | Path) -> tuple[Path, str, int]:
     _fail_if(not python.is_file(), f"base Python interpreter is missing: {python}")
     cache = check_cache_path(CACHE_ROOT, "a cache root")
     cache.mkdir(parents=True, exist_ok=True)
+    readelf = shutil.which("readelf")
+    _fail_if(readelf is None, "readelf is required to verify the glibc 2.28 floor")
     with tempfile.TemporaryDirectory(prefix="wake-release-", dir=cache) as directory:
         work = Path(directory)
         home, tmp = work / "home", work / "tmp"
@@ -190,7 +213,9 @@ def _build_and_package(out_root: str | Path) -> tuple[Path, str, int]:
         _run([str(work / "venv/bin/python"), "-m", "PyInstaller", "--noconfirm", "--clean",
               "--log-level=INFO", "--distpath", str(work / "dist"), "--workpath", str(work / "build"),
               str(SPEC)], env)
-        return package_artifact(work / "dist" / ARTIFACT, provenance, out_root)
+        artifact = work / "dist" / ARTIFACT
+        _verify_glibc(artifact, provenance, readelf)
+        return package_artifact(artifact, provenance, out_root)
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="build_release",
                                      description="Build the reproducible Linux x86_64 wake-worker release package.")

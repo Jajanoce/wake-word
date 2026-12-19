@@ -552,8 +552,8 @@ It writes only `.build-cache/wake/release/utsuwa.wake/`: `mod.json` (shared
 symlinks). It rejects non-Linux hosts, over 256 MiB, models, CUDA/NVIDIA and
 bundled host system libraries/PortAudio, checking archive entry names and
 supplied provenance source paths (not a cryptographic binding; real builds use
-provenance from the same private build directory). Runtime: Linux x86_64, glibc >= 2.28, libstdc++ >=
-GLIBCXX_3.4.22, PortAudio; host import remains GUI-only: no headless route exists.
+provenance from the same private build directory). Real builds check ELF GLIBC
+needs <= 2.28 via readelf and retain selected libpython; runtime: Linux x86_64/glibc 2.28, libstdc++/PortAudio, GUI-only host import, no headless route.
 
 ## Wake engines
 

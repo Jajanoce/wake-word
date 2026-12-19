@@ -1,18 +1,19 @@
 """Public-command tests for the reproducible release package builder (Unit 2)."""
 from __future__ import annotations
-import hashlib, importlib.util, json, os, stat, struct
+import hashlib, importlib.util, json, os, shutil, stat, struct, subprocess
 from pathlib import Path
 import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / "src/wake_worker/package"
 RELEASE, REQUIREMENTS = PKG / "build_release.py", PKG / "release-build-requirements.txt"
 TEMPLATE, README, MOD_ID = PKG / "manifest.template.json", ROOT / "README.md", "utsuwa.wake"
+RELEASE_ARTIFACT = ROOT / ".build-cache" / "wake" / "release" / MOD_ID / "wake-worker"
 MAGIC, COOKIE, TOC = b"MEI\014\013\012\013\016", struct.Struct("!8sIIII64s"), struct.Struct("!IIIIBc")
 spec = importlib.util.spec_from_file_location("build_release", RELEASE)
 release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 def make_artifact(path: Path, extra: tuple[str, ...] = (), size: int | None = None) -> Path:
-    names = ["entry.py", "faster_whisper/assets/silero_vad_v6.onnx",
+    names = ["entry.py", "libpython3.12.so.1.0", "faster_whisper/assets/silero_vad_v6.onnx",
              "av.libs/libasound-abc.so.2.0.0", *extra]
     parts = []
     for name in names:
@@ -54,7 +55,7 @@ def snapshot(package):
 def test_public_command_writes_only_mod_json_and_executable_with_digest(
     tmp_path, capsys, artifact, provenanced
 ):
-    out = tmp_path / "out"
+    out = tmp_path / ".build-cache" / "out"
     assert run(out, artifact, provenanced) == 0
     captured, package = capsys.readouterr().out, out / MOD_ID
     entries = sorted(package.iterdir())
@@ -78,7 +79,7 @@ def test_public_command_writes_only_mod_json_and_executable_with_digest(
 def test_public_command_enforces_the_256_mib_boundary(tmp_path, capsys, monkeypatch, provenanced):
     assert release.MAX_BYTES == 256 * 1024 * 1024
     monkeypatch.setattr(release, "MAX_BYTES", 2048)
-    out = tmp_path / "out"
+    out = tmp_path / ".build-cache" / "out"
     assert run(out, make_artifact(tmp_path / "ok", size=2048), provenanced) == 0
     before = (out / MOD_ID / "wake-worker").read_bytes()
     assert run(out, make_artifact(tmp_path / "big", size=2049), provenanced) == 1
@@ -96,17 +97,17 @@ def test_public_command_refuses_invalid_or_symlinked_artifacts(tmp_path, capsys,
         artifact.write_bytes(b"not an ELF file")
     elif kind == "no-archive":
         artifact.write_bytes(make_artifact(tmp_path / "real").read_bytes()[:64] + b"no cookie")
-    out = tmp_path / "out"
+    out = tmp_path / ".build-cache" / "out"
     assert run(out, artifact, provenanced) == 1
     error = capsys.readouterr().err
-    assert error
+    assert error and "output root" not in error
     assert kind != "wrong-os" or "Linux" in error
     assert not (out / MOD_ID).exists()
 @pytest.mark.parametrize("kind", ["extra-file", "symlink-entry"])
 def test_public_command_refuses_unowned_or_symlinked_package_entries(
     tmp_path, capsys, kind, artifact, provenanced
 ):
-    out = tmp_path / "out"
+    out = tmp_path / ".build-cache" / "out"
     assert run(out, artifact, provenanced) == 0
     package, sentinel = out / MOD_ID, tmp_path / "sentinel"
     sentinel.write_bytes(b"keep")
@@ -126,7 +127,7 @@ def test_public_command_refuses_unowned_or_symlinked_package_entries(
 def test_public_command_refuses_forbidden_archive_inventory(
     tmp_path, capsys, entry, word, provenanced
 ):
-    out = tmp_path / "out"
+    out = tmp_path / ".build-cache" / "out"
     assert run(out, make_artifact(tmp_path / "artifact", extra=(entry,)), provenanced) == 1
     assert word in capsys.readouterr().err.lower()
     assert not (out / MOD_ID).exists()
@@ -135,7 +136,7 @@ def test_public_command_refuses_forbidden_archive_inventory(
                                     "/usr/lib/libportaudio.so.2"])
 def test_public_command_refuses_host_system_library_sources(tmp_path, capsys, source, artifact):
     provenance = write_provenance(tmp_path / "prov.json", [{"dest": "lib.so", "source": source}])
-    out = tmp_path / "out"
+    out = tmp_path / ".build-cache" / "out"
     assert run(out, artifact, provenance) == 1
     error = capsys.readouterr().err.lower()
     assert "host system" in error or "portaudio" in error
@@ -151,3 +152,21 @@ def test_release_requirements_and_readme_pin_and_document_the_builder():
     for token in ("build_release.py", "release-build-requirements.txt", "mod.json",
                   "wake-worker", "256 MiB", "GUI", "headless"):
         assert token in section
+def test_public_command_allows_selected_host_libpython(tmp_path, artifact):
+    lib = "/usr/lib/libpython3.12.so.1.0"
+    provenance = write_provenance(tmp_path / "prov.json", [{"dest": "libpython3.12.so.1.0", "source": lib}])
+    out = tmp_path / ".build-cache" / "out"
+    assert run(out, artifact, provenance) == 0
+def test_glibc_floor_rejects_above_2_28_and_unknown_analysis(provenanced):
+    for readelf in ("/bin/false", shutil.which("readelf")):
+        with pytest.raises(release.BuildError, match="glibc"):
+            release._verify_glibc(Path("/bin/true"), provenanced, readelf)
+def test_model_free_boot_smoke_exits_4_with_no_stdout(tmp_path):
+    if not RELEASE_ARTIFACT.is_file():
+        pytest.skip("release artifact not built")
+    cwd, tmp = tmp_path / ".build-cache" / "cwd", tmp_path / ".build-cache" / "tmp"
+    cwd.mkdir(parents=True); tmp.mkdir()
+    p = subprocess.run([str(RELEASE_ARTIFACT)], stdin=subprocess.DEVNULL, capture_output=True,
+                       env={"TMPDIR": str(tmp)}, cwd=str(cwd), timeout=30, check=False)
+    assert (p.returncode, p.stdout) == (4, b"")
+    assert b"whisper-small" in p.stderr and b"Traceback" not in p.stderr
