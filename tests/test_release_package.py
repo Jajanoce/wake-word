@@ -203,7 +203,7 @@ def test_smoke_boot_accepts_missing_model_exit_with_no_stdout_and_diagnostic(fak
 def test_smoke_boot_rejects_unexpected_boot(fake_boot, name, body, match):
     with pytest.raises(release.BuildError, match=match):
         release._smoke_boot(fake_boot(name, body))
-def test_smoke_boot_uses_fresh_cwd_empty_env_and_bounded_timeout(tmp_path, monkeypatch):
+def test_smoke_boot_uses_fresh_cwd_controlled_tmpdir_and_bounded_timeout(tmp_path, monkeypatch):
     executable, seen = tmp_path / "wake-worker", {}
     def fake_run(command, **kwargs):
         seen.update(command=command, **kwargs)
@@ -211,9 +211,29 @@ def test_smoke_boot_uses_fresh_cwd_empty_env_and_bounded_timeout(tmp_path, monke
         return subprocess.CompletedProcess(command, 4, b"", f"{DIAGNOSTIC}\n".encode())
     monkeypatch.setattr(release.subprocess, "run", fake_run)
     release._smoke_boot(executable)
-    assert seen["command"] == [str(executable)] and seen["env"] == {}
+    assert seen["command"] == [str(executable)]
+    assert seen["env"] == {"TMPDIR": str(Path(seen["cwd"]).resolve())}
     assert seen["stdin"] == subprocess.DEVNULL and seen["capture_output"] is True
     assert seen["timeout"] == 30 and seen["check"] is False
+    assert not Path(seen["cwd"]).exists()
+def test_smoke_boot_honors_configured_tmpdir_and_drops_ambient_env(tmp_path, monkeypatch):
+    temp_root = tmp_path / "configured-tmp"
+    temp_root.mkdir()
+    monkeypatch.setenv("TMPDIR", str(temp_root))
+    monkeypatch.setenv("WAKE_MODELS_DIR", str(tmp_path / "leaked-models"))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "leaked-hf"))
+    monkeypatch.setattr(release.tempfile, "tempdir", None)
+    executable, seen = tmp_path / "wake-worker", {}
+    def fake_run(command, **kwargs):
+        seen.update(command=command, **kwargs)
+        cwd = Path(kwargs["cwd"])
+        assert cwd.is_dir() and cwd.resolve().parent == temp_root.resolve() and list(cwd.iterdir()) == []
+        return subprocess.CompletedProcess(command, 4, b"", f"{DIAGNOSTIC}\n".encode())
+    monkeypatch.setattr(release.subprocess, "run", fake_run)
+    release._smoke_boot(executable)
+    assert seen["env"] == {"TMPDIR": str(Path(seen["cwd"]).resolve())}
+    assert Path(seen["env"]["TMPDIR"]).is_absolute()
+    assert Path(seen["env"]["TMPDIR"]).parent == temp_root.resolve()
     assert not Path(seen["cwd"]).exists()
 def test_smoke_boot_rejects_timeout(tmp_path, monkeypatch):
     def timeout(*args, **kwargs):

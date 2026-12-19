@@ -140,8 +140,9 @@ def _verify_glibc(artifact: Path, provenance: Path, readelf: str) -> None:
 def _smoke_boot(executable: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="wake-release-smoke-") as directory:
         try:
-            run = subprocess.run([str(executable)], cwd=directory, env={}, stdin=subprocess.DEVNULL,
-                                 capture_output=True, timeout=30, check=False)
+            run = subprocess.run([str(executable)], cwd=directory,
+                                 env={"TMPDIR": str(Path(directory).resolve())},
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
         except subprocess.TimeoutExpired as exc:
             raise BuildError(f"smoke boot timed out after 30s: {executable}") from exc
         except FileNotFoundError as exc:
