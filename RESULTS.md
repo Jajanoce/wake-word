@@ -7,7 +7,7 @@ its threshold. The ADR set no numbers beforehand, so every target below is marke
 
 Measured once, 2026-12-04, on the reference machine, with the bench in
 `src/wake_worker/bench/`. Raw JSON (per-clip rows, sweeps, stream detections) stays
-in `/mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/bench/run1/` and is not
+in the workspace bench output directory `.build-cache/wake/bench/run1/` and is not
 committed. Everything is synthetic and local: no microphone was opened, no audio
 left the machine.
 
@@ -318,12 +318,12 @@ PYTHONPATH=src uv run python -m wake_worker.bench corpus
 # one configuration per invocation, raw JSON under .build-cache/wake/bench/<dir>
 for engine in kws whisper-base-cpu whisper-base-cuda whisper-small-cpu whisper-small-cuda; do
   PYTHONPATH=src uv run python -m wake_worker.bench run --engine "$engine" \
-    --out /mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/bench/run1
+    --out .build-cache/wake/bench/run1
 done
 
 # the table of §4
 PYTHONPATH=src uv run python -m wake_worker.bench report \
-  --runs /mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/bench/run1
+  --runs .build-cache/wake/bench/run1
 ```
 
 These commands reproduce §4 as measured. They predate the T7 tail padding:

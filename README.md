@@ -144,12 +144,11 @@ tests would run if the models were placed in `<repo>/.build-cache/wake/models`.
 
 ## Seam conformance
 
-The wire is the frozen process-mod seam v0,
-[`coordination/PROCESS-MOD-SEAM-V0.md`](../../coordination/PROCESS-MOD-SEAM-V0.md)
-at `2a41b5b354b176803a0e608f075cac2132ea115c` (host `feat/mod-host-process`).
-That path is relative to this repository checked out as `mods/wake-word` in the
-Modora workspace: the seam lives in the workspace root and is not part of
-this repository.
+The wire is the frozen process-mod seam v0, defined by Modora's Mod Host (spec
+revision `2a41b5b354b176803a0e608f075cac2132ea115c`, host branch
+`feat/mod-host-process`). The seam specification is maintained in the Modora
+development workspace and is not part of this repository, but the parts the
+worker relies on are captured here:
 `tests/seam_vectors.py` copies the spec's constants, closed sets and Appendix A
 vectors, and `tests/test_seam_vectors.py` pins the implementation to them, so no
 constant or field can drift silently.
@@ -483,13 +482,14 @@ purge deletes `<package data directory>`; only paths outside it survive (such as
 the fixed per-user folder or an absolute `models_dir` outside it). A relative
 custom path is purged if it resolves inside it.
 
-For this local test on the development machine, `models_dir` can be
-`/mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/models`: that workspace
-directory already holds `whisper-small`, `whisper-base` and `kws`, and it is the
-directory the startup measurement in [Operational notes](#operational-notes) used
-(whisper-small). No download is needed. That path belongs to this machine's
-workspace and is **not** a distributable default; every other setup points
-`models_dir` at its own models directory (or uses the standard fallback above).
+If you already have models in a local directory (for example one that holds
+`whisper-small`, `whisper-base` and `kws`), you can point `models_dir` at that
+absolute path and skip the download. The startup measurement in
+[Operational notes](#operational-notes) used such a local directory with
+whisper-small. Otherwise, point `models_dir` at the directory where you prepared
+the models, or use the standard fallback above. For the compiled release,
+`~/.local/share/modora-wake-word/models` is the standard default model
+directory.
 
 The repository's own cache, `<repo>/.build-cache/wake`, holds **no models**: a
 fresh checkout has only the uv cache and the managed Python there, so the tests
@@ -537,9 +537,7 @@ rebuild.
 
 Click **Activate**: **Start** stays disabled until the mod is active. In the
 settings form set `models_dir` to the absolute models directory from
-[Step 2](#step-2-prepare-the-models) -- for this local test
-`/mnt/Datos-2TB/AI/Tools/utsuwa-modded/.build-cache/wake/models`, which already
-holds the models and needs no download -- and save. The other defaults are
+[Step 2](#step-2-prepare-the-models) and save. The other defaults are
 phrase `Makise`, engine `whisper`, `whisper_model` `small`, device `auto`,
 handoff on, `dev_wav_path` empty. Click **Start process**: the state goes
 `starting`, then `running`, and the microphone starts listening.
@@ -672,7 +670,7 @@ interpreter, a zipapp or a compiled bundle) is still the open owner decision
 
 ## Release package (Linux x86_64)
 
-Guía en español: [RELEASE.md](docs/RELEASE.md).
+Release guide: [RELEASE.md](docs/RELEASE.md).
 
 `src/wake_worker/package/build_release.py` builds the reproducible package in an
 isolated CPU-only venv from `uv.lock` (no GPU extra) and pinned
@@ -1074,3 +1072,19 @@ reason when `piper`, the voice or `ffmpeg` is missing.
   `tests/test_kws.py` and `tests/test_whisper.py` run the real models and skip
   with an explicit reason when one is absent.
 - `ATTRIBUTION.md` — legacy-code origin and third-party licenses.
+
+## Contributing & Feedback
+
+Contributions, bug reports, and ideas are welcome!
+
+- Read the [Contributing Guide](CONTRIBUTING.md) to learn how to report problems,
+  suggest improvements, and open a pull request.
+- Found a bug or have a suggestion? Open an
+  [issue](https://github.com/Jajanoce/wake-word/issues).
+- Want to ask a question or discuss an idea? Start a thread in
+  [Discussions](https://github.com/Jajanoce/wake-word/discussions).
+- Problems with the Modora desktop app itself belong in
+  [Modora](https://github.com/Jajanoce/modora).
+
+Please follow the [Code of Conduct](CODE_OF_CONDUCT.md). For security issues, see
+[SECURITY.md](SECURITY.md).

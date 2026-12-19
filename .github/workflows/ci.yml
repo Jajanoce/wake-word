@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      # Tests that need downloaded models, Piper, or a real microphone are
+      # skipped automatically, so a clean checkout is enough.
+      - name: Install dependencies
+        run: |
+          source env.sh
+          uv sync --frozen
+
+      - name: Run tests
+        run: |
+          source env.sh
+          uv run pytest -q
