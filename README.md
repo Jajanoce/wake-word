@@ -92,8 +92,10 @@ those mod-side choices open (§14).
 
 `python -m wake_worker` speaks the seam on stdout. Settings come from a file the
 host writes (`launch-settings.json`, below) and, only as a developer fallback
-when that file is missing or invalid, from the environment. argv is never read
-for behavior.
+when that file is missing or invalid, from the environment. With no arguments
+(argv = the entry only) argv is never read for behavior and the seam never
+touches the network; the explicit `wake-worker fetch-models ...` subcommand never
+starts the seam (see [Release package](#release-package-linux-x86_64)).
 
 ### Microphone backend
 
@@ -178,7 +180,8 @@ file:
 `models_dir` is this worker's addition to the supervisor's list of settings: the
 seam's launch environment carries no `HF_HOME`, so the host has to be able to say
 where the downloaded models live. The host never downloads models: fetching is a
-manual developer step (`python -m wake_worker.fetch_models ...`, below). A host
+manual step (`./wake-worker fetch-models ...` in the release binary, or
+`python -m wake_worker.fetch_models ...` from source, below). A host
 purge deletes `data/<id>`, including a `<cwd>/models`, so models that must
 survive a purge normally live outside the data directory via an absolute
 `models_dir`.
@@ -214,6 +217,10 @@ unchanged:
 2. the `models` sibling of `HF_HOME` when that is set;
 3. the project cache `.build-cache/wake/models`.
 
+The release binary's manual `fetch-models` CLI has one binary-only fallback: with no
+`--models-dir`, `WAKE_CACHE_ROOT`, `WAKE_MODELS_DIR` or `HF_HOME`, it uses
+`<dir of wake-worker>/.build-cache/wake/models` beside the executable; source and
+no-argument worker runs keep the repository cache and seam settings.
 The mode decides, never directory existence: an existing empty `<cwd>/models`
 is ignored without a settings file, a valid file fails closed on `<cwd>/models`
 when the model is missing there, and an invalid file logs one `settings:` line
@@ -557,6 +564,28 @@ supplied provenance source paths (not a cryptographic binding; real builds use
 provenance from the same private build directory). Real builds check ELF GLIBC
 needs <= 2.28 via readelf and retain selected libpython; runtime: Linux x86_64/glibc 2.28, libstdc++/PortAudio, GUI-only host import, no headless route.
 
+### Fetching models with the release binary (without Python or uv)
+
+Models are never bundled. The compiled `wake-worker` downloads and verifies them
+itself (network only on this explicit manual command):
+
+```sh
+./wake-worker fetch-models whisper-small                 # also whisper-base, kws
+./wake-worker fetch-models whisper-small kws --models-dir /abs/path/to/models
+```
+
+`--models-dir <PATH>` is the models base folder with the same meaning as the
+mod's `models_dir` setting (absolute, or relative to the current directory);
+files land in `<PATH>/<model>/...`, then point `models_dir` in Utsuwa there.
+Without `--models-dir`, `WAKE_CACHE_ROOT`, `WAKE_MODELS_DIR` or `HF_HOME`, the
+binary defaults to `<dir of wake-worker>/.build-cache/wake/models`; source
+`python -m wake_worker.fetch_models` keeps the repository `.build-cache/wake/models`.
+`./wake-worker --help` and `./wake-worker fetch-models --help` show usage; info
+is stdout, errors stderr, exit `0` success, `2` usage error, `1` download or
+verification failure. Verified models are untouched and mismatching local files
+are never overwritten. With no arguments the binary remains the host seam worker;
+an unknown subcommand/argument fails cleanly on stderr with stdout empty.
+
 ## Wake engines
 
 `src/wake_worker/detectors/` holds the `Detector` seam and its implementations:
@@ -576,7 +605,8 @@ loads exactly one model and shares it between its detector and its transcriber.
 
 The checkpoint is pinned by repository and full revision in
 `src/wake_worker/models.py`; every listed file also has its size and sha256. The
-fetch is explicit and is the only network path in the worker:
+fetch is explicit and is the only network path in the worker (release binary:
+`./wake-worker fetch-models kws --models-dir <dir>` without Python or uv):
 
 ```sh
 source env.sh
@@ -609,7 +639,8 @@ exact wording observed in the repository and in the legacy lab.
 ### Whisper model fetch
 
 Two pinned CTranslate2 builds of OpenAI Whisper are in the same registry
-(`models.WHISPER_BASE`, `models.WHISPER_SMALL`) and the same CLI:
+(`models.WHISPER_BASE`, `models.WHISPER_SMALL`) and the same CLI (release binary:
+`./wake-worker fetch-models whisper-base whisper-small --models-dir <dir>`):
 
 ```sh
 source env.sh
@@ -850,8 +881,10 @@ reason when `piper`, the voice or `ffmpeg` is missing.
   VAD segmenter, phrase matcher (see above).
 - `src/wake_worker/models.py` — the pinned model registry (`ModelSpec`,
   `model_dir`, fail-closed `verify`, `ensure`) and the mode-based models root.
-- `src/wake_worker/fetch_models.py` — the explicit `python -m
-  wake_worker.fetch_models kws` downloader; the only network path.
+- `src/wake_worker/fetch_models.py` — the explicit model downloader: the legacy
+  `python -m wake_worker.fetch_models kws` one-model CLI and the release binary's
+  `wake-worker fetch-models <model...> [--models-dir PATH]` subcommand; the only
+  network path.
 - `src/wake_worker/worker.py` — the seam state machine: handshake, leases, pause/
   resume, listen, capture, ping, quit, and the exit codes above.
 - `src/wake_worker/settings.py` — the host's `launch-settings.json`: strict
@@ -859,9 +892,9 @@ reason when `piper`, the voice or `ffmpeg` is missing.
   stderr line, and the reported source that selects the models-root mode.
 - `src/wake_worker/package/` — shared manifest v2 (`manifest.template.json`), developer
   builder `build_dev_package.py`, release `build_release.py` + `wake_worker.spec` + pins.
-- `src/wake_worker/__main__.py` — the process entry point: claims stdout, configures
-  stderr logging, loads `launch-settings.json` (or the environment), exports the
-  documented `EXIT_CODES`, and exits with `Worker.run()`'s code.
+- `src/wake_worker/__main__.py` — the process entry point: dispatches explicit
+  manual `fetch-models` before the seam; with no arguments claims stdout, loads
+  `launch-settings.json` (or environment), exports `EXIT_CODES`, and runs the worker.
 - `tests/` — behavior tests, written test-first; `tests/synth.py` generates the
   synthetic audio (silence, tone, noise, speech-like burst), `tests/speech.py`
   generates the Piper speech fixture for the real VAD/Whisper tests,
@@ -871,8 +904,8 @@ reason when `piper`, the voice or `ffmpeg` is missing.
   conformance suite, and `tests/test_main_e2e.py`
   drives a real `python -m wake_worker` over pipes (KWS wake plus Whisper capture,
   and the exit-4 launch failures). `tests/test_models.py` and
-  `tests/test_fetch_models.py` use fake files and an injected fetcher (no
-  network); `tests/test_engines.py` replaces the heavy constructors;
+  `tests/test_fetch_models.py` and `tests/test_fetch_models_cli.py` use fake
+  files and an injected fetcher (no network); `tests/test_engines.py` replaces the heavy constructors;
   `tests/test_kws.py` and `tests/test_whisper.py` run the real models and skip
   with an explicit reason when one is absent.
 - `ATTRIBUTION.md` — legacy-code origin and third-party licenses.

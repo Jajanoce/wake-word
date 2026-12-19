@@ -254,6 +254,20 @@ def fake_build(tmp_path, monkeypatch):
             write_provenance(Path(env["WAKE_RELEASE_PROVENANCE"]))
     monkeypatch.setattr(release, "_run", fake_run)
     return cache
+def test_release_entry_source_serves_fetch_models_help_and_rejects_unknown(tmp_path):
+    entry = tmp_path / "entry.py"
+    entry.write_text(release.ENTRY_SOURCE, encoding="utf-8")
+    def run(*args):
+        return subprocess.run([sys.executable, str(entry), *args], cwd=str(tmp_path),
+                              env={"PYTHONPATH": str(ROOT / "src")}, capture_output=True,
+                              text=True, check=False)
+    helped = run("fetch-models", "--help")
+    assert helped.returncode == 0 and helped.stderr == ""
+    assert "fetch-models" in helped.stdout and "--models-dir" in helped.stdout
+    rejected = run("unknown")
+    assert rejected.returncode == 2 and rejected.stdout == "" and rejected.stderr
+
+
 @pytest.mark.parametrize("fail_smoke", [False, True])
 def test_fresh_build_smokes_staged_executable_before_publish(
     tmp_path, monkeypatch, fake_build, fail_smoke

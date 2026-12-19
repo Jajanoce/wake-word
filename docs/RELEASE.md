@@ -24,7 +24,26 @@ La release entrega un `.tar.gz` de transporte (`utsuwa.wake-<versión>-linux-x86
    un `mod.json` local, no el comprimido, y verifica el `digest` contra `wake-worker`.
 
 ## Modelos
-Los modelos **no van en el paquete**. Se descargan aparte y se verifican por tamaño y SHA-256 contra los pines de `src/wake_worker/models.py`:
+Los modelos **no van en el paquete** y el worker nunca descarga modelos. Quien usa la release compilada
+no necesita Python ni `uv`: descarga y verifica los modelos con el propio binario:
+```sh
+./wake-worker fetch-models whisper-small                # también: whisper-base, kws
+./wake-worker fetch-models whisper-small kws --models-dir /ruta/absoluta/models
+```
+- Modelos soportados: `whisper-small`, `whisper-base` y `kws` (uno o varios).
+- `--models-dir <ruta>` es la carpeta base de modelos, con el mismo significado que el ajuste `models_dir`
+  del mod: puede ser absoluta o relativa al directorio actual, y los modelos quedan en `<ruta>/<modelo>/...`;
+  después apunta `models_dir` en Modora a esa misma carpeta.
+- Sin `--models-dir`, si no hay `WAKE_CACHE_ROOT` (ni `WAKE_MODELS_DIR`/`HF_HOME`), el binario usa
+  `<directorio de wake-worker>/.build-cache/wake/models`; el modo fuente/desarrollo conserva
+  `.build-cache/wake/models` del repositorio.
+- La descarga reutiliza los pines de `src/wake_worker/models.py`, verifica tamaño y SHA-256 y nunca
+  sobrescribe un archivo existente que no coincida.
+- `./wake-worker --help` y `./wake-worker fetch-models --help` muestran la ayuda. Información a stdout,
+  errores a stderr; códigos: `0` éxito, `2` uso incorrecto, `1` descarga/verificación fallida. Sin
+  argumentos sigue siendo el worker del seam (un subcomando desconocido falla por stderr, stdout vacío).
+
+Desde el repositorio (desarrollo), el CLI de un solo modelo sigue igual y escribe el progreso en stderr:
 ```sh
 source env.sh
 uv run python -m wake_worker.fetch_models whisper-small  # también: whisper-base, kws

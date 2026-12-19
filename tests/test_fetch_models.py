@@ -103,6 +103,40 @@ def test_download_rejects_a_payload_that_does_not_match_the_pin(
     assert models.verify(spec), "a corrupt model must never verify"
 
 
+def test_download_uses_an_explicit_models_root_without_the_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("WAKE_MODELS_DIR", str(tmp_path / "decoy"))
+    spec, data = make_spec()
+    calls, root = [], tmp_path / "explicit"
+    directory = fetch_models.download(
+        spec, fetcher=fake_fetcher(data, calls), stream=io.StringIO(), root=root)
+    assert directory == root / "fake"
+    assert calls == [(spec.repo_id, name, spec.revision) for name in data]
+    assert models.verify(spec, root) == [] and not (tmp_path / "decoy").exists()
+
+
+def test_download_explicit_root_still_refuses_a_corrupt_local_file(tmp_path):
+    spec, data = make_spec()
+    root = tmp_path / "explicit"
+    directory = root / "fake"
+    directory.mkdir(parents=True)
+    for name, payload in data.items():
+        (directory / name).write_bytes(payload)
+    (directory / "encoder.onnx").write_bytes(b"corrupt")
+    calls = []
+    with pytest.raises(fetch_models.DownloadError, match="encoder.onnx"):
+        fetch_models.download(
+            spec, fetcher=fake_fetcher(data, calls), stream=io.StringIO(), root=root)
+    assert calls == [] and (directory / "encoder.onnx").read_bytes() == b"corrupt"
+
+
+def test_download_defaults_progress_to_stderr(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("WAKE_MODELS_DIR", str(tmp_path))
+    spec, data = make_spec()
+    fetch_models.download(spec, fetcher=fake_fetcher(data, []))
+    captured = capsys.readouterr()
+    assert captured.out == "" and "downloading" in captured.err and "verified" in captured.err
+
+
 def test_download_does_not_overwrite_a_corrupt_local_file(
     tmp_path, monkeypatch
 ):
@@ -149,6 +183,14 @@ def test_main_rejects_an_unknown_model_name():
         fetch_models.main(["whisper"])
 
     assert raised.value.code == 2
+
+
+def test_main_keeps_one_model_positional_and_downloads_nothing_on_extra(monkeypatch):
+    calls: list[tuple] = []
+    monkeypatch.setattr(fetch_models, "download", lambda *a, **k: calls.append((a, k)))
+    with pytest.raises(SystemExit) as raised:
+        fetch_models.main(["kws", "whisper-base"])
+    assert raised.value.code == 2 and calls == []
 
 
 def test_the_fetch_destination_is_the_project_cache_for_a_standalone_cwd(
