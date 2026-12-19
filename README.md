@@ -181,10 +181,12 @@ file:
 seam's launch environment carries no `HF_HOME`, so the host has to be able to say
 where the downloaded models live. The host never downloads models: fetching is a
 manual step (`./wake-worker fetch-models ...` in the release binary, or
-`python -m wake_worker.fetch_models ...` from source, below). A host
-purge deletes `data/<id>`, including a `<cwd>/models`, so models that must
-survive a purge normally live outside the data directory via an absolute
-`models_dir`.
+`python -m wake_worker.fetch_models ...` from source, below). The release
+binary defaults to the fixed folder `~/.local/share/modora-wake-word/models`
+(or `$XDG_DATA_HOME/modora-wake-word/models`), outside both the release and the
+data directory. A host purge deletes `data/<id>`, including a `<cwd>/models`,
+so models that must survive a purge normally live outside the data directory via
+an absolute `models_dir`.
 
 Precedence: a **valid file** wins over the `WAKE_*` **environment**, which wins
 over the **safe defaults**. One unknown key at any level, a wrong type, a wrong
@@ -210,17 +212,24 @@ worker with an empty environment, so its file is the only settings source. A
 missing model fails closed on the named root, and exit 4 names it.
 
 Without a valid file the worker is a **standalone** launch: no file, an invalid
-file, the fetch CLI, or a developer environment run. Its pre-T8a precedence is
-unchanged:
+file, or a developer environment run. Its pre-T8a precedence is unchanged:
 
 1. `WAKE_MODELS_DIR`;
 2. the `models` sibling of `HF_HOME` when that is set;
 3. the project cache `.build-cache/wake/models`.
 
-The release binary's manual `fetch-models` CLI has one binary-only fallback: with no
-`--models-dir`, `WAKE_CACHE_ROOT`, `WAKE_MODELS_DIR` or `HF_HOME`, it uses
-`<dir of wake-worker>/.build-cache/wake/models` beside the executable; source and
-no-argument worker runs keep the repository cache and seam settings.
+The release binary's manual `fetch-models` CLI is the one exception to that
+standalone precedence: for a frozen binary the order is `--models-dir`,
+`WAKE_MODELS_DIR`, then a fixed user folder outside the release,
+`$XDG_DATA_HOME/modora-wake-word/models` when `XDG_DATA_HOME` is an absolute
+non-empty path, else `$HOME/.local/share/modora-wake-word/models` when `HOME`
+is absolute and non-empty. `WAKE_CACHE_ROOT` and `HF_HOME` never redirect the
+frozen CLI, and with no usable location it fails as a usage error (exit 2,
+stderr asks for `--models-dir`, stdout empty) before writing or downloading
+anything. The subcommand prints the final absolute base once on stdout as
+`Models base (models_dir): <path>`; point the mod's `models_dir` there. Source
+`python -m wake_worker.fetch_models` and no-argument worker runs keep the
+repository cache and seam settings.
 The mode decides, never directory existence: an existing empty `<cwd>/models`
 is ignored without a settings file, a valid file fails closed on `<cwd>/models`
 when the model is missing there, and an invalid file logs one `settings:` line
@@ -574,11 +583,18 @@ itself (network only on this explicit manual command):
 ./wake-worker fetch-models whisper-small kws --models-dir /abs/path/to/models
 ```
 
-`--models-dir <PATH>` is the models base folder with the same meaning as the
-mod's `models_dir` setting (absolute, or relative to the current directory);
-files land in `<PATH>/<model>/...`, then point `models_dir` in Utsuwa there.
-Without `--models-dir`, `WAKE_CACHE_ROOT`, `WAKE_MODELS_DIR` or `HF_HOME`, the
-binary defaults to `<dir of wake-worker>/.build-cache/wake/models`; source
+`--models-dir <PATH>` is optional and is the models base folder with the same
+meaning as the mod's `models_dir` setting (absolute, or relative to the current
+directory); files land in `<PATH>/<model>/...`, then point `models_dir` in Modora
+there. By default the binary uses a fixed user folder outside the release,
+`$XDG_DATA_HOME/modora-wake-word/models` (absolute non-empty `XDG_DATA_HOME`) or
+`~/.local/share/modora-wake-word/models` (absolute non-empty `HOME`), kept
+across versions; precedence is `--models-dir` > `WAKE_MODELS_DIR` > that fixed
+folder, and `WAKE_CACHE_ROOT`/`HF_HOME` do not redirect the compiled binary. If
+none of them is valid (for example an empty environment), it fails cleanly on
+stderr asking for `--models-dir`, exit `2`, with empty stdout and nothing written
+or downloaded. The subcommand prints the final absolute base once on stdout as
+`Models base (models_dir): <path>`. Source
 `python -m wake_worker.fetch_models` keeps the repository `.build-cache/wake/models`.
 `./wake-worker --help` and `./wake-worker fetch-models --help` show usage; info
 is stdout, errors stderr, exit `0` success, `2` usage error, `1` download or
@@ -586,16 +602,22 @@ verification failure. Verified models are untouched and mismatching local files
 are never overwritten. With no arguments the binary remains the host seam worker;
 an unknown subcommand/argument fails cleanly on stderr with stdout empty.
 
-For an existing installation, keep models in a fixed absolute folder outside the
-release directory and pass that same path to both `--models-dir` and the mod's
-`models_dir` setting in Modora. To update, use the host to inspect, approve and
-update the new package (`mod.json` + `wake-worker`); the models in that fixed
-folder stay in place and need not be downloaded again. Re-running `fetch-models`
-with the same `--models-dir` leaves already verified models untouched and
-downloads only new or missing files; a mismatching local file is never
-overwritten (remove it manually and retry). Do not use the release-local default
-`<dir of wake-worker>/.build-cache/wake/models` to keep models across versions:
-it lives inside that release directory.
+### Updating an existing installation
+
+Models live by default in `~/.local/share/modora-wake-word/models` (or
+`$XDG_DATA_HOME/modora-wake-word/models`), outside the release, so `--models-dir`
+is optional. To update, use the host to inspect, approve and update the new
+package (`mod.json` + `wake-worker`), then point `models_dir` in Modora at that
+same fixed folder (the absolute path printed by `fetch-models`). The models in
+that folder stay in place and need not be downloaded again. Re-running
+`fetch-models <models>` leaves already verified models untouched and downloads
+only new or missing files; a mismatching local file is never overwritten (remove
+it manually and retry). If you downloaded models beside the executable with an
+older version (`<dir of wake-worker>/.build-cache/wake/models`), move them to
+the fixed folder or re-run `fetch-models <models>` to download them there, then
+point `models_dir` in Modora to the fixed folder. A custom
+`--models-dir <abs-path>` still works if you prefer another fixed folder; use
+the same path in Modora.
 
 ## Wake engines
 
@@ -617,7 +639,7 @@ loads exactly one model and shares it between its detector and its transcriber.
 The checkpoint is pinned by repository and full revision in
 `src/wake_worker/models.py`; every listed file also has its size and sha256. The
 fetch is explicit and is the only network path in the worker (release binary:
-`./wake-worker fetch-models kws --models-dir <dir>` without Python or uv):
+`./wake-worker fetch-models kws`, optional `--models-dir <dir>`, without Python or uv):
 
 ```sh
 source env.sh
@@ -651,7 +673,7 @@ exact wording observed in the repository and in the legacy lab.
 
 Two pinned CTranslate2 builds of OpenAI Whisper are in the same registry
 (`models.WHISPER_BASE`, `models.WHISPER_SMALL`) and the same CLI (release binary:
-`./wake-worker fetch-models whisper-base whisper-small --models-dir <dir>`):
+`./wake-worker fetch-models whisper-base whisper-small`, optional `--models-dir <dir>`):
 
 ```sh
 source env.sh

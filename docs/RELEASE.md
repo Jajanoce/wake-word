@@ -31,41 +31,54 @@ no necesita Python ni `uv`: descarga y verifica los modelos con el propio binari
 ./wake-worker fetch-models whisper-small kws --models-dir /ruta/absoluta/models
 ```
 - Modelos soportados: `whisper-small`, `whisper-base` y `kws` (uno o varios).
-- `--models-dir <ruta>` es la carpeta base de modelos, con el mismo significado que el ajuste `models_dir`
-  del mod: puede ser absoluta o relativa al directorio actual, y los modelos quedan en `<ruta>/<modelo>/...`;
-  después apunta `models_dir` en Modora a esa misma carpeta.
-- Sin `--models-dir`, si no hay `WAKE_CACHE_ROOT` (ni `WAKE_MODELS_DIR`/`HF_HOME`), el binario usa
-  `<directorio de wake-worker>/.build-cache/wake/models`; el modo fuente/desarrollo conserva
-  `.build-cache/wake/models` del repositorio.
+- Por defecto, sin `--models-dir`, el binario compilado guarda en una carpeta fija fuera de la release:
+  `$XDG_DATA_HOME/modora-wake-word/models` si `XDG_DATA_HOME` es una ruta absoluta no vacía, o
+  `~/.local/share/modora-wake-word/models` con un `HOME` absoluto y no vacío. Esa carpeta no depende de
+  la versión del binario: se conserva entre actualizaciones.
+- Precedencia del binario compilado: `--models-dir` > `WAKE_MODELS_DIR` > carpeta fija del usuario.
+  `WAKE_CACHE_ROOT` y `HF_HOME` no redirigen los modelos del binario compilado.
+- `--models-dir <ruta>` es opcional y es la carpeta base de modelos, con el mismo significado que el ajuste
+  `models_dir` del mod: puede ser absoluta o relativa al directorio actual, y los modelos quedan en
+  `<ruta>/<modelo>/...`. Sin `--models-dir`, `WAKE_MODELS_DIR`, `XDG_DATA_HOME` ni `HOME` válidos, falla
+  limpiamente por stderr pidiendo `--models-dir`, con código `2`, stdout vacío y sin escribir nada.
+- El subcomando imprime en stdout la ruta final absoluta de la carpeta base como `Models base
+  (models_dir): <ruta>`; apunta `models_dir` en Modora a esa misma carpeta. Los modelos quedan en
+  `<base>/<modelo>/...`.
 - La descarga reutiliza los pines de `src/wake_worker/models.py`, verifica tamaño y SHA-256 y nunca
   sobrescribe un archivo existente que no coincida.
 - `./wake-worker --help` y `./wake-worker fetch-models --help` muestran la ayuda. Información a stdout,
   errores a stderr; códigos: `0` éxito, `2` uso incorrecto, `1` descarga/verificación fallida. Sin
   argumentos sigue siendo el worker del seam (un subcomando desconocido falla por stderr, stdout vacío).
 
-Desde el repositorio (desarrollo), el CLI de un solo modelo sigue igual y escribe el progreso en stderr:
+Desde el repositorio (desarrollo), el CLI de un solo modelo sigue igual y escribe el progreso en stderr;
+conserva `.build-cache/wake/models` del repositorio y respeta `WAKE_MODELS_DIR`/`HF_HOME`/`WAKE_CACHE_ROOT`:
 ```sh
 source env.sh
 uv run python -m wake_worker.fetch_models whisper-small  # también: whisper-base, kws
 ```
-Configura `models_dir` con una ruta absoluta; el worker nunca descarga modelos.
+Configura `models_dir` en Modora con una ruta absoluta; el worker nunca descarga modelos.
 
 ## Actualizar una instalación existente
 
-Para conservar los modelos entre versiones, guárdalos en una carpeta fija fuera de la carpeta de la
-release y usa la misma ruta absoluta en `--models-dir` y en el ajuste `models_dir` de Modora:
+Por defecto los modelos viven fuera de la release, en `~/.local/share/modora-wake-word/models` (o
+`$XDG_DATA_HOME/modora-wake-word/models`), así que `--models-dir` ya no hace falta para conservarlos:
 ```sh
-./wake-worker fetch-models whisper-small --models-dir /ruta/absoluta-fija/models
+./wake-worker fetch-models whisper-small                # imprime la carpeta base fija
 ```
 - Para actualizar, inspecciona, aprueba y actualiza el nuevo paquete desde Modora (`mod.json` +
-  `wake-worker`); los modelos de esa carpeta fija se conservan y no hace falta volver a descargarlos.
-  No edites a mano el almacén de paquetes del host.
-- Si vuelves a ejecutar `./wake-worker fetch-models <modelos> --models-dir /ruta/absoluta-fija/models`
-  sobre esa carpeta, los modelos ya verificados quedan intactos y solo se descargan los archivos nuevos
-  o faltantes. Un archivo local que no coincide no se sobrescribe: quítalo a mano y reintenta.
-- No uses el destino por defecto junto al ejecutable
-  (`<directorio de wake-worker>/.build-cache/wake/models`) para conservar los modelos entre versiones:
-  vive dentro de la carpeta de esa release.
+  `wake-worker`); no edites a mano el almacén de paquetes del host. Luego apunta `models_dir` en Modora a
+  esa misma carpeta fija (la ruta absoluta que imprime `fetch-models`); los modelos se conservan y no hace
+  falta volver a descargarlos.
+- Si vuelves a ejecutar `./wake-worker fetch-models <modelos>` sobre esa carpeta fija, los modelos ya
+  verificados quedan intactos y solo se descargan los archivos nuevos o faltantes. Un archivo local que
+  no coincide no se sobrescribe: quítalo a mano y reintenta.
+- Si con una versión anterior descargaste modelos junto al ejecutable
+  (`<directorio de wake-worker>/.build-cache/wake/models`), muévelos a la carpeta fija
+  (`~/.local/share/modora-wake-word/models` o `$XDG_DATA_HOME/modora-wake-word/models`) o vuelve a
+  ejecutar `./wake-worker fetch-models <modelos>` para descargarlos en esa carpeta fija; luego apunta
+  `models_dir` en Modora allí. Ese destino junto al ejecutable ya no se usa.
+- `--models-dir /ruta/absoluta-fija/models` sigue disponible si prefieres otra carpeta fija; usa la misma
+  ruta en Modora y en el comando.
 
 ## Publicar una release mediante tag
 El workflow `.github/workflows/release.yml` se dispara solo al subir un tag `v*`: en un runner `ubuntu-24.04`

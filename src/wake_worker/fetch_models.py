@@ -9,7 +9,9 @@ success. It never follows a branch or a different revision.
 
 Usage: `python -m wake_worker.fetch_models kws` (legacy one-model CLI, progress
 on stderr) or `wake-worker fetch-models <model...> [--models-dir PATH]` (release
-binary manual CLI, progress on stdout, errors on stderr).
+binary manual CLI, progress on stdout, errors on stderr; its default models
+base is the fixed user folder `$XDG_DATA_HOME/modora-wake-word/models` or
+`$HOME/.local/share/modora-wake-word/models`, kept across release versions).
 """
 
 from __future__ import annotations
@@ -30,10 +32,15 @@ Fetcher = Callable[[str, str, str, Path], Path]
 EXIT_CLI_OK = 0
 EXIT_CLI_ERROR = 1
 EXIT_CLI_USAGE = 2
+USER_MODELS_APP_DIR = "modora-wake-word"
 
 
 class DownloadError(RuntimeError):
     """The downloaded model does not match its pinned manifest."""
+
+
+class CliUsageError(ValueError):
+    """The manual CLI cannot resolve its required input before any work."""
 
 
 def _huggingface_fetch(
@@ -109,34 +116,63 @@ def download(
     return directory
 
 
+def _is_frozen(frozen: bool | None) -> bool:
+    return bool(getattr(sys, "frozen", False)) if frozen is None else frozen
+
+
+def _frozen_user_root(environ: Mapping[str, str]) -> Path | None:
+    """The fixed user data folder for the release binary, or None if absent.
+
+    Only an absolute non-empty `XDG_DATA_HOME` or `HOME` counts: relative
+    values are ignored as XDG specifies, with no cwd or `Path.home()` fallback.
+    """
+    xdg = environ.get("XDG_DATA_HOME")
+    if xdg and Path(xdg).is_absolute():
+        return Path(xdg) / USER_MODELS_APP_DIR / models.DEFAULT_MODELS_DIRNAME
+    home = environ.get("HOME")
+    if home and Path(home).is_absolute():
+        return (
+            Path(home)
+            / ".local"
+            / "share"
+            / USER_MODELS_APP_DIR
+            / models.DEFAULT_MODELS_DIRNAME
+        )
+    return None
+
+
 def resolve_cli_root(
     models_dir: str | Path | None = None,
     *,
     environ: Mapping[str, str] | None = None,
     cwd: str | Path | None = None,
     frozen: bool | None = None,
-    executable: str | Path | None = None,
 ) -> Path:
     """The models base for the manual `fetch-models` CLI only.
 
     `--models-dir` follows mod-setting semantics (absolute kept, `~` expanded,
-    relative against cwd) and ignores the environment. A frozen binary with no
-    `--models-dir`, `WAKE_CACHE_ROOT`, `WAKE_MODELS_DIR` or `HF_HOME` defaults
-    beside its executable; source and the no-arg seam keep the repo cache.
+    relative against cwd) and ignores the environment. A frozen binary then
+    takes `WAKE_MODELS_DIR`, else the fixed user folder
+    `$XDG_DATA_HOME/modora-wake-word/models` (absolute non-empty XDG_DATA_HOME)
+    or `$HOME/.local/share/modora-wake-word/models` (absolute non-empty HOME).
+    With none of them a frozen run raises `CliUsageError` before any output or
+    write; `WAKE_CACHE_ROOT` and `HF_HOME` never redirect it. Source runs and
+    the no-arg seam keep the repository cache.
     """
     source = os.environ if environ is None else environ
     base = Path.cwd() if cwd is None else Path(cwd)
     if models_dir:
         return models.resolve_root(models_dir, environ=source, cwd=base)
-    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
-    if is_frozen and not any(
-        source.get(name)
-        for name in (models.CACHE_ROOT_ENV, "WAKE_MODELS_DIR", "HF_HOME")
-    ):
-        binary = Path(sys.executable if executable is None else executable)
-        return binary.resolve().parent / models.CACHE_DIR_NAME / "wake" / (
-            models.DEFAULT_MODELS_DIRNAME
-        )
+    if _is_frozen(frozen):
+        if wake_models_dir := source.get("WAKE_MODELS_DIR"):
+            return models.resolve_root(wake_models_dir, environ=source, cwd=base)
+        user_root = _frozen_user_root(source)
+        if user_root is None:
+            raise CliUsageError(
+                "no default models directory: pass --models-dir PATH, set "
+                "WAKE_MODELS_DIR, or set an absolute XDG_DATA_HOME or HOME"
+            )
+        return user_root
     return models.resolve_root(None, environ=source, cwd=base)
 
 
@@ -164,7 +200,9 @@ def _cli_parser(prog: str = "wake-worker") -> argparse.ArgumentParser:
         "fetch-models", help="download and verify pinned models (network access)", allow_abbrev=False,
         description=(
             "Download one or more pinned wake_word models and verify every file's "
-            "size and SHA-256. Existing files are never overwritten."
+            "size and SHA-256. Existing files are never overwritten. The release "
+            "binary uses a fixed models folder, $XDG_DATA_HOME/modora-wake-word/"
+            "models or ~/.local/share/modora-wake-word/models, kept across versions."
         ),
     )
     fetch.add_argument(
@@ -175,7 +213,10 @@ def _cli_parser(prog: str = "wake-worker") -> argparse.ArgumentParser:
         "--models-dir", metavar="PATH", type=_nonempty_models_dir,
         help=(
             "non-empty models base directory (same meaning as the mod's models_dir; "
-            "absolute, or relative to the current directory)"
+            "absolute, or relative to the current directory); its final absolute "
+            "path is printed for Modora's models_dir. Release default when omitted: "
+            "WAKE_MODELS_DIR, else the fixed folder $XDG_DATA_HOME/modora-wake-word/"
+            "models or ~/.local/share/modora-wake-word/models"
         ),
     )
     return parser
@@ -194,7 +235,6 @@ def cli(
     environ: Mapping[str, str] | None = None,
     cwd: str | Path | None = None,
     frozen: bool | None = None,
-    executable: str | Path | None = None,
     fetcher: Fetcher | None = None,
     out: TextIO | None = None,
     err: TextIO | None = None,
@@ -208,14 +248,21 @@ def cli(
             parsed = parser.parse_args(argv)
     except SystemExit as exc:
         return _exit_code(exc)
+    is_frozen = _is_frozen(frozen)
     try:
-        root = resolve_cli_root(parsed.models_dir, environ=environ, cwd=cwd, frozen=frozen, executable=executable)
+        root = resolve_cli_root(parsed.models_dir, environ=environ, cwd=cwd, frozen=frozen)
+        if is_frozen:
+            base = root if root.is_absolute() else Path(os.path.abspath(root))
+            print(f"Models base (models_dir): {base}", file=out_stream)
         # Argparse validated every name and option before any download starts.
         for spec in [models.MODELS[name] for name in parsed.models]:
             if fetcher is None:
                 download(spec, root=root, stream=out_stream)
             else:
                 download(spec, root=root, stream=out_stream, fetcher=fetcher)
+    except CliUsageError as exc:
+        print(f"error: {exc}", file=err_stream)
+        return EXIT_CLI_USAGE
     except (DownloadError, models.ModelNotAvailable, OSError) as exc:
         print(f"error: {exc}", file=err_stream)
         return EXIT_CLI_ERROR

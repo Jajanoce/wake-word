@@ -220,6 +220,8 @@ def test_smoke_boot_honors_configured_tmpdir_and_drops_ambient_env(tmp_path, mon
     temp_root = tmp_path / "configured-tmp"
     temp_root.mkdir()
     monkeypatch.setenv("TMPDIR", str(temp_root))
+    monkeypatch.setenv("HOME", str(tmp_path / "leaked-home"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "leaked-xdg"))
     monkeypatch.setenv("WAKE_MODELS_DIR", str(tmp_path / "leaked-models"))
     monkeypatch.setenv("HF_HOME", str(tmp_path / "leaked-hf"))
     monkeypatch.setattr(release.tempfile, "tempdir", None)
@@ -264,6 +266,8 @@ def test_release_entry_source_serves_fetch_models_help_and_rejects_unknown(tmp_p
     helped = run("fetch-models", "--help")
     assert helped.returncode == 0 and helped.stderr == ""
     assert "fetch-models" in helped.stdout and "--models-dir" in helped.stdout
+    for token in ("modora-wake-word", "XDG_DATA_HOME", "fixed", "versions"):
+        assert token in helped.stdout, token
     rejected = run("unknown")
     assert rejected.returncode == 2 and rejected.stdout == "" and rejected.stderr
 
